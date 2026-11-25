@@ -484,4 +484,45 @@ public class S3RequestTests
         req.PartNumberMarker.Should().Be(5);
         req.MaxUploads.Should().Be(20);
     }
+
+    #region Security-Remediation-S3Request-Tests
+
+    [TestMethod]
+    public void S3Request_IPv6Host_ParsedCorrectlyWithoutCrashing()
+    {
+        var settings = new SharpS3Settings();
+
+        // IPv6 bracketed host
+        var req = new S3Request(
+            "GET",
+            "/mybucket/mykey",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]> { ["host"] = new[] { "[::1]:8080" } },
+            Stream.Null,
+            settings);
+
+        req.Hostname.Should().Be("[::1]");
+        req.RequestStyle.Should().Be(S3RequestStyle.PathStyle);
+        req.Bucket.Should().Be("mybucket");
+        req.Key.Should().Be("mykey");
+    }
+
+    [TestMethod]
+    public void SharpS3Settings_RestrictVirtualHostingToBaseDomains_Enforced()
+    {
+        var settings = new SharpS3Settings
+        {
+            RestrictVirtualHostingToBaseDomains = true,
+            BaseDomains = new List<string> { "s3.mycompany.com" }
+        };
+
+        // Allowed configured domain
+        settings.GetMatchingBaseDomain("mybucket.s3.mycompany.com").Should().Be("s3.mycompany.com");
+
+        // Unconfigured domain should not match when restricted
+        settings.GetMatchingBaseDomain("mybucket.attacker.com").Should().BeNull();
+    }
+
+    #endregion
+
 }

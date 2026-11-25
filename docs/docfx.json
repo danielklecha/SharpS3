@@ -22,6 +22,12 @@
           "_site/**",
           "filterConfig.yml"
         ]
+      },
+      {
+        "files": [
+          "CONTRIBUTING.md"
+        ],
+        "src": ".."
       }
     ],
     "resource": [

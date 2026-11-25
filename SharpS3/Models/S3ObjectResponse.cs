@@ -22,6 +22,16 @@ public sealed class S3ObjectResponse : IDisposable
     private readonly Stream _stream;
     private bool _disposed;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="S3ObjectResponse"/> class with response details and payload stream.
+    /// </summary>
+    /// <param name="httpResponse">The underlying HTTP response message.</param>
+    /// <param name="stream">The payload response stream.</param>
+    /// <param name="contentLength">Payload content length in bytes.</param>
+    /// <param name="contentType">MIME content type of the object.</param>
+    /// <param name="eTag">Entity tag (ETag) of the object.</param>
+    /// <param name="lastModified">Timestamp when the object was last modified.</param>
+    /// <param name="metadata">User-defined metadata key-value pairs.</param>
     public S3ObjectResponse(
         HttpResponseMessage httpResponse,
         Stream stream,
@@ -97,10 +107,12 @@ public sealed class S3ObjectResponse : IDisposable
             _stream.Dispose();
             _httpResponse.Dispose();
             _disposed = true;
+            GC.SuppressFinalize(this);
         }
     }
 
 #if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
+    /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
         if (!_disposed)

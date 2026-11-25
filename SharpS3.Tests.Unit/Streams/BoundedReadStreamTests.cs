@@ -1,5 +1,3 @@
-#pragma warning disable CA2022
-
 namespace SharpS3.Tests.Unit;
 
 using System;
@@ -480,7 +478,7 @@ public class BoundedReadStreamTests
         Action act = () =>
         {
             Span<byte> dest = stackalloc byte[10];
-            bounded.Read(dest);
+            _ = bounded.Read(dest);
         };
         var ex = act.Should().Throw<S3Exception>();
         ex.Which.Error.Code.Should().Be(ErrorCode.EntityTooLarge);
@@ -502,7 +500,7 @@ public class BoundedReadStreamTests
         Action act = () =>
         {
             Span<byte> extra = stackalloc byte[3];
-            bounded.Read(extra);
+            _ = bounded.Read(extra);
         };
         var ex = act.Should().Throw<S3Exception>();
         ex.Which.Error.Code.Should().Be(ErrorCode.EntityTooLarge);

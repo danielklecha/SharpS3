@@ -1,4 +1,4 @@
-﻿namespace SharpS3.Models;
+namespace SharpS3.Models;
 
 using System.Runtime.Serialization;
 
@@ -261,6 +261,11 @@ public enum S3RequestType
         /// </summary>
         [EnumMember(Value = "ObjectUploadPartCopy")]
         ObjectUploadPartCopy,
+        /// <summary>
+        /// CORS preflight OPTIONS request.
+        /// </summary>
+        [EnumMember(Value = "Options")]
+        Options,
 
         #endregion
     }

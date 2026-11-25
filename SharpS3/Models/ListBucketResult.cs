@@ -46,7 +46,7 @@ namespace SharpS3.Models
             get
             {
                 if (_Marker == null && ResponseSerializationContext.ListType == 1) return "";
-                return _Marker;
+                return _Marker ?? "";
             }
             set
             {
@@ -215,13 +215,13 @@ namespace SharpS3.Models
         {
             if (String.IsNullOrEmpty(name)) throw new ArgumentNullException(nameof(name));
             Name = name;
-            Prefix = prefix;
-            Marker = marker;
+            Prefix = prefix!;
+            Marker = marker!;
             KeyCount = keyCount;
             MaxKeys = maxKeys;
-            Delimiter = delimiter;
+            Delimiter = delimiter!;
             IsTruncated = isTruncated;
-            NextContinuationToken = nextToken;
+            NextContinuationToken = nextToken!;
             if (contents != null) Contents = contents;
             if (prefixes != null) CommonPrefixes = prefixes;
             BucketRegion = bucketRegion;

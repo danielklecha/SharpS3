@@ -259,3 +259,15 @@ paket-files/
 # Signing and secrets
 secrets/
 *.snk
+
+# Code Coverage
+[Cc]overage[Rr]eport*/
+[Cc]ode[Cc]overage*/
+[Cc]overage[Rr]esults*/
+**/[Cc]overage[Rr]esults/
+coverage.cobertura.xml
+coverage.json
+coverage.info
+*.coverage
+*.coveragexml
+

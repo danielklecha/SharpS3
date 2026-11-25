@@ -228,5 +228,6 @@ public class AwsChunkSigner : IDisposable
     public void Dispose()
     {
         _Disposed = true;
+        GC.SuppressFinalize(this);
     }
 }

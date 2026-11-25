@@ -296,6 +296,27 @@ public class AwsSignatureV2Tests
     }
 
     [TestMethod]
+    public void Validate_WithMissingOrEmptySignature_Throws_SignatureDoesNotMatch()
+    {
+        var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "date", new[] { "Tue, 27 Mar 2007 19:36:42 +0000" } }
+        };
+        var query = new Dictionary<string, string>();
+
+        var request = new S3Request(
+            "GET",
+            "/mybucket/mykey.txt",
+            query,
+            headers,
+            Stream.Null);
+
+        var act = () => AwsSignatureV2.Validate(request, SecretKey);
+        var ex = act.Should().Throw<S3Exception>().Which;
+        ex.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+    }
+
+    [TestMethod]
     public void CalculateHeaderSignature_WithAmzHeaders_HandlesNullEmptyAndMixedValues()
     {
         var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
@@ -544,4 +565,214 @@ public class AwsSignatureV2Tests
 
         sig.Should().NotBeNullOrWhiteSpace();
     }
+
+
+    #region Relocated-AwsSignatureV2-Tests
+
+    [TestMethod]
+    public void AwsSignatureV2_CanonicalResource_Subresources_And_Headers()
+    {
+        var headers = new Dictionary<string, string[]>
+        {
+            ["x-amz-date"] = new[] { "Tue, 27 Mar 2007 19:36:41 +0000" },
+            ["x-amz-storage-class"] = new[] { "REDUCED_REDUNDANCY" },
+            ["x-amz-meta-custom"] = new[] { "value1, value2" },
+            ["Content-Type"] = new[] { "text/plain" },
+            ["Content-MD5"] = new[] { "Q2hlY2sgSW50ZWdyaXR5IQ==" }
+        };
+
+        var query = new Dictionary<string, string>
+        {
+            ["acl"] = "",
+            ["versionId"] = "v123",
+            ["unrelated"] = "ignored"
+        };
+
+        // 1. CalculateHeaderSignature with x-amz-date and subresources in query
+        string sig = AwsSignatureV2.CalculateHeaderSignature(
+            httpMethod: "GET",
+            headers: headers,
+            rawPath: "/my-object",
+            bucket: "my-bucket",
+            requestStyle: S3RequestStyle.PathStyle,
+            queryParameters: query,
+            secretKey: "secret"
+        );
+        sig.Should().NotBeNullOrEmpty();
+
+        // 2. CalculateSignedUrlSignature with VirtualHostedStyle and empty path
+        string urlSig = AwsSignatureV2.CalculateSignedUrlSignature(
+            httpMethod: "PUT",
+            headers: new Dictionary<string, string[]> { ["Date"] = new[] { "Wed, 28 Mar 2007 01:29:59 +0000" } },
+            rawPath: "",
+            bucket: "my-bucket",
+            requestStyle: S3RequestStyle.VirtualHostedStyle,
+            queryParameters: new Dictionary<string, string>(),
+            expires: 1234567890L,
+            secretKey: "secret"
+        );
+        urlSig.Should().NotBeNullOrEmpty();
+    }
+
+    [TestMethod]
+    public void AwsSignatureV2_IncludesExpandedSubresourcesInCanonicalResource()
+    {
+        var headers = new Dictionary<string, string[]>
+        {
+            ["Date"] = new[] { "Tue, 27 Mar 2007 19:36:42 +0000" }
+        };
+
+        var query = new Dictionary<string, string>
+        {
+            ["response-content-disposition"] = "attachment; filename=test.txt",
+            ["response-content-type"] = "application/octet-stream",
+            ["analytics"] = "config1",
+            ["encryption"] = "",
+            ["inventory"] = "rule1",
+            ["metrics"] = "metric1",
+            ["object-lock"] = "",
+            ["publicAccessBlock"] = "",
+            ["replication"] = "",
+            ["partnumber"] = "2", // lowercase key mapped to canonical partNumber
+            ["uploadid"] = "xyz", // lowercase key mapped to canonical uploadId
+            ["ignoredParam"] = "value"
+        };
+
+        string sig = AwsSignatureV2.CalculateHeaderSignature(
+            "GET",
+            "/mybucket/mykey",
+            null,
+            S3RequestStyle.PathStyle,
+            headers,
+            query,
+            SecretKey);
+
+        sig.Should().NotBeNullOrEmpty();
+    }
+
+    [TestMethod]
+    public void AwsSignatureV2_AmzHeaderWhitespaceNormalization()
+    {
+        var headers = new Dictionary<string, string[]>
+        {
+            ["Date"] = new[] { "Tue, 27 Mar 2007 19:36:42 +0000" },
+            ["x-amz-meta-notes"] = new[] { "  line1\r\n\tline2    line3  " }
+        };
+
+        string sig = AwsSignatureV2.CalculateHeaderSignature(
+            "GET",
+            "/mybucket/mykey",
+            null,
+            S3RequestStyle.PathStyle,
+            headers,
+            new Dictionary<string, string>(),
+            SecretKey);
+
+        sig.Should().NotBeNullOrEmpty();
+    }
+
+    [TestMethod]
+    public void AwsSignatureV2_GenerateSignedUrl_ValidInputs_GeneratesCorrectUrl()
+    {
+        string fullUrl = "https://s3.amazonaws.com/examplebucket/photos/puppy.jpg";
+        long expires = 1175139620;
+
+        string signedUrl = AwsSignatureV2.GenerateSignedUrl(
+            "GET",
+            fullUrl,
+            AccessKey,
+            SecretKey,
+            expires);
+
+        signedUrl.Should().StartWith(fullUrl + "?");
+        signedUrl.Should().Contain("AWSAccessKeyId=" + Uri.EscapeDataString(AccessKey));
+        signedUrl.Should().Contain("Expires=1175139620");
+        signedUrl.Should().Contain("Signature=");
+    }
+
+    [TestMethod]
+    public void AwsSignatureV2_GenerateSignedUrl_WithDateTimeOffset_GeneratesCorrectUrl()
+    {
+        string fullUrl = "https://s3.amazonaws.com/examplebucket/photos/puppy.jpg";
+        var expiresAt = DateTimeOffset.FromUnixTimeSeconds(1175139620);
+
+        string signedUrl = AwsSignatureV2.GenerateSignedUrl(
+            "GET",
+            fullUrl,
+            AccessKey,
+            SecretKey,
+            expiresAt);
+
+        signedUrl.Should().Contain("Expires=1175139620");
+    }
+
+    [TestMethod]
+    public void AwsSignatureV2_GenerateSignedUrl_WithVirtualHostedStyleBucket()
+    {
+        string fullUrl = "https://examplebucket.s3.amazonaws.com/photos/puppy.jpg";
+        long expires = 1175139620;
+
+        string signedUrl = AwsSignatureV2.GenerateSignedUrl(
+            "GET",
+            fullUrl,
+            AccessKey,
+            SecretKey,
+            expires,
+            bucket: "examplebucket");
+
+        signedUrl.Should().Contain("AWSAccessKeyId=");
+    }
+
+    [TestMethod]
+    public void AwsSignatureV2_GenerateSignedUrl_WithExistingQueryParams_PreservesThem()
+    {
+        string fullUrl = "https://s3.amazonaws.com/examplebucket/photos/puppy.jpg?acl";
+        long expires = 1175139620;
+
+        string signedUrl = AwsSignatureV2.GenerateSignedUrl(
+            "GET",
+            fullUrl,
+            AccessKey,
+            SecretKey,
+            expires);
+
+        signedUrl.Should().Contain("?acl&AWSAccessKeyId=");
+    }
+
+    [TestMethod]
+    public void AwsSignatureV2_GenerateSignedUrl_ValidationExceptions()
+    {
+        string validUrl = "https://s3.amazonaws.com/examplebucket/photos/puppy.jpg";
+
+        // Null / empty method
+        Action act1 = () => AwsSignatureV2.GenerateSignedUrl(null!, validUrl, AccessKey, SecretKey, 1000);
+        act1.Should().Throw<ArgumentNullException>();
+
+        // Null / empty url
+        Action act2 = () => AwsSignatureV2.GenerateSignedUrl("GET", null!, AccessKey, SecretKey, 1000);
+        act2.Should().Throw<ArgumentNullException>();
+
+        // Null / empty accessKey
+        Action act3 = () => AwsSignatureV2.GenerateSignedUrl("GET", validUrl, null!, SecretKey, 1000);
+        act3.Should().Throw<ArgumentNullException>();
+
+        // Null / empty secretKey
+        Action act4 = () => AwsSignatureV2.GenerateSignedUrl("GET", validUrl, AccessKey, null!, 1000);
+        act4.Should().Throw<ArgumentNullException>();
+
+        // Invalid expires <= 0
+        Action act5 = () => AwsSignatureV2.GenerateSignedUrl("GET", validUrl, AccessKey, SecretKey, 0);
+        act5.Should().Throw<ArgumentOutOfRangeException>();
+
+        // Non-absolute or non-http url
+        Action act6 = () => AwsSignatureV2.GenerateSignedUrl("GET", "/photos/puppy.jpg", AccessKey, SecretKey, 1000);
+        act6.Should().Throw<ArgumentException>();
+
+        // Already signed url
+        string alreadySigned = "https://s3.amazonaws.com/b/k?AWSAccessKeyId=KEY&Expires=1000&Signature=SIG";
+        Action act7 = () => AwsSignatureV2.GenerateSignedUrl("GET", alreadySigned, AccessKey, SecretKey, 1000);
+        act7.Should().Throw<ArgumentException>();
+    }
+
+    #endregion
 }

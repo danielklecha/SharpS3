@@ -1,5 +1,3 @@
-#pragma warning disable CS8600, CS8601, CS8602, CS8603, CS8604, CS8620
-
 namespace SharpS3
 {
     using System;
@@ -76,7 +74,7 @@ namespace SharpS3
                 try
                 {
                     ActivityKind kind = Activity.Current == null ? ActivityKind.Server : ActivityKind.Internal;
-                    _Activity = telemetry.Source.StartActivity(S3ServerTelemetryNames.RequestSpanPrefix + _Operation, kind);
+                    _Activity = telemetry.Source?.StartActivity(S3ServerTelemetryNames.RequestSpanPrefix + _Operation, kind);
                 }
                 catch (Exception)
                 {
@@ -208,7 +206,7 @@ namespace SharpS3
 
             try
             {
-                _Telemetry.RecordError(S3ServerTelemetry.ErrorTypeOf(ex), S3ServerTelemetryNames.StageCallback);
+                _Telemetry.RecordError(S3ServerTelemetry.ErrorTypeOf(ex)!, S3ServerTelemetryNames.StageCallback);
 
                 if (_Activity != null)
                 {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 namespace SharpS3.Tests.Unit;
 
 using System;
@@ -608,4 +609,85 @@ public class SerializationHelperTests
         Action actNullObject = () => SerializationHelper.SerializeXml(null!);
         actNullObject.Should().Throw<ArgumentNullException>();
     }
+
+
+    #region Relocated-CoverageCompletion-Serialization-Tests
+
+    [TestMethod]
+    public void SerializationHelper_CopyObject_CatchBlock_And_TelemetryStages()
+    {
+        // CopyObject catch block
+        var copyRes = SerializationHelper.CopyObject<ThrowingXmlObject>(new ThrowingXmlObject());
+        copyRes.Should().BeNull();
+
+        // DeserializeXml / SerializeXml with active RequestTelemetry to cover TelemetryStage.Fail catch filters
+        using var actListener = new ActivityListener
+        {
+            ShouldListenTo = _ => true,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
+        };
+        ActivitySource.AddActivityListener(actListener);
+
+        using var meterListener = new System.Diagnostics.Metrics.MeterListener();
+        meterListener.InstrumentPublished = (instr, l) => l.EnableMeasurementEvents(instr);
+        meterListener.Start();
+
+        var settings = new SharpS3Settings();
+        using var telemetry = new S3ServerTelemetry(new S3ServerTelemetrySettings(), () => settings, () => true);
+        var rt = telemetry.BeginRequest();
+        RequestTelemetry.Current = rt;
+
+        // DeserializeXml with invalid XML to trigger TelemetryStage.Fail
+        var actDeserialize = () => SerializationHelper.DeserializeXml<Error>("<InvalidXml>>");
+        actDeserialize.Should().Throw<Exception>();
+
+        // SerializeXml with type that throws on serialization
+        var actSerialize = () => SerializationHelper.SerializeXml(new ThrowingXmlObject());
+        actSerialize.Should().Throw<Exception>();
+
+        RequestTelemetry.Current = null;
+    }
+
+    public class ThrowingXmlObject
+    {
+        public string Value => throw new InvalidOperationException("Serialization failure test");
+    }
+
+    [TestMethod]
+    public void SerializationContext_ObjectMetadata_ListBucketResult()
+    {
+        // ResponseSerializationContext null serialize delegate throws ArgumentNullException (line 63)
+        Action actNull = () => ResponseSerializationContext.Run(0, false, false, null!);
+        actNull.Should().Throw<ArgumentNullException>().WithParameterName("serialize");
+
+        // ResponseSerializationContext getters inside and outside Run
+        _ = ResponseSerializationContext.SuppressListOwner;
+        _ = ResponseSerializationContext.ListType;
+        _ = ResponseSerializationContext.DeleteQuiet;
+
+        ResponseSerializationContext.Run(1, true, true, () =>
+        {
+            ResponseSerializationContext.ListType.Should().Be(1);
+            ResponseSerializationContext.SuppressListOwner.Should().BeTrue();
+            ResponseSerializationContext.DeleteQuiet.Should().BeTrue();
+            return "ok";
+        }).Should().Be("ok");
+
+        // ObjectMetadata.ShouldSerializeOwner
+        var meta = new ObjectMetadata("obj1", DateTime.UtcNow, "\"etag\"", 100, new Owner("id", "name"));
+        meta.ShouldSerializeOwner().Should().BeTrue();
+
+        // ListBucketResult.Marker non-null
+        var listRes = new ListBucketResult();
+        listRes.Marker = "marker-val";
+        listRes.Marker.Should().Be("marker-val");
+
+        // ShouldSerializeMarker when ListType is 0 (default)
+        listRes.Marker = null;
+        listRes.ShouldSerializeMarker().Should().BeFalse();
+        listRes.Marker = "marker-val";
+        listRes.ShouldSerializeMarker().Should().BeTrue();
+    }
+
+    #endregion
 }

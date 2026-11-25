@@ -1,5 +1,3 @@
-#pragma warning disable CS8600, CS8601, CS8602, CS8603, CS8604, CS8620
-
 namespace SharpS3
 {
     using System;
@@ -23,12 +21,12 @@ namespace SharpS3
             get { return _Settings; }
         }
 
-        internal ActivitySource Source
+        internal ActivitySource? Source
         {
             get { return _Source; }
         }
 
-        internal Meter Meter
+        internal Meter? Meter
         {
             get { return _Meter; }
         }
@@ -106,7 +104,7 @@ namespace SharpS3
 
                 _Meter.CreateObservableGauge<int>(
                     S3ServerTelemetryNames.BuildInfo,
-                    () => new Measurement<int>(1, new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeVersion, _LibraryVersion)),
+                    () => new Measurement<int>(1, Tag(S3ServerTelemetryNames.AttributeVersion, _LibraryVersion)),
                     null,
                     "S3Server library version; the value is always 1.");
 
@@ -152,14 +150,16 @@ namespace SharpS3
 
         #region Internal-Methods
 
-        internal RequestTelemetry BeginRequest()
+        private static KeyValuePair<string, object?> Tag(string key, object? value) => new KeyValuePair<string, object?>(key, value);
+
+        internal RequestTelemetry? BeginRequest()
         {
             if (_Disposed) return null;
 
             bool metricsObserved = _Meter != null
-                && (_Requests.Enabled || _RequestDuration.Enabled || _StageDuration.Enabled || _CallbackDuration.Enabled
-                    || _Errors.Enabled || _RequestsActive.Enabled || _SignatureValidations.Enabled || _ObjectSize.Enabled
-                    || _CallbackInvocations.Enabled || _SignatureDuration.Enabled);
+                && (_Requests!.Enabled || _RequestDuration!.Enabled || _StageDuration!.Enabled || _CallbackDuration!.Enabled
+                    || _Errors!.Enabled || _RequestsActive!.Enabled || _SignatureValidations!.Enabled || _ObjectSize!.Enabled
+                    || _CallbackInvocations!.Enabled || _SignatureDuration!.Enabled);
 
             bool tracesObserved = _Source != null && _Source.HasListeners();
 
@@ -168,27 +168,27 @@ namespace SharpS3
             return new RequestTelemetry(this, tracesObserved);
         }
 
-        internal void RecordRequest(string operation, string outcome, string handler, string errorType, double seconds)
+        internal void RecordRequest(string operation, string outcome, string handler, string? errorType, double seconds)
         {
             if (_Meter == null) return;
 
             try
             {
-                KeyValuePair<string, object> op = new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeOperation, operation);
-                KeyValuePair<string, object> oc = new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeOutcome, outcome);
+                var op = Tag(S3ServerTelemetryNames.AttributeOperation, operation);
+                var oc = Tag(S3ServerTelemetryNames.AttributeOutcome, outcome);
 
                 if (String.IsNullOrEmpty(errorType))
                 {
-                    _Requests.Add(1, op, oc, new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeHandler, handler));
+                    _Requests!.Add(1, op, oc, Tag(S3ServerTelemetryNames.AttributeHandler, handler));
                 }
                 else
                 {
-                    _Requests.Add(1, op, oc,
-                        new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeHandler, handler),
-                        new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeErrorType, errorType));
+                    _Requests!.Add(1, op, oc,
+                        Tag(S3ServerTelemetryNames.AttributeHandler, handler),
+                        Tag(S3ServerTelemetryNames.AttributeErrorType, errorType));
                 }
 
-                _RequestDuration.Record(seconds, op, oc);
+                _RequestDuration!.Record(seconds, op, oc);
             }
             catch (Exception)
             {
@@ -197,7 +197,7 @@ namespace SharpS3
 
         internal bool AddActive(long delta)
         {
-            if (_Meter == null || !_RequestsActive.Enabled) return false;
+            if (_Meter == null || !_RequestsActive!.Enabled) return false;
 
             try
             {
@@ -216,10 +216,10 @@ namespace SharpS3
 
             try
             {
-                _StageDuration.Record(
+                _StageDuration!.Record(
                     seconds,
-                    new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeStage, stage),
-                    new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeOutcome, outcome));
+                    Tag(S3ServerTelemetryNames.AttributeStage, stage),
+                    Tag(S3ServerTelemetryNames.AttributeOutcome, outcome));
             }
             catch (Exception)
             {
@@ -236,19 +236,19 @@ namespace SharpS3
                 outcome = outcome ?? S3ServerTelemetryNames.OutcomeSuccess;
                 if (seconds < 0) seconds = 0;
 
-                KeyValuePair<string, object> cb = new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeCallback, callback);
-                KeyValuePair<string, object> oc = new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeOutcome, outcome);
+                var cb = Tag(S3ServerTelemetryNames.AttributeCallback, callback);
+                var oc = Tag(S3ServerTelemetryNames.AttributeOutcome, outcome);
 
                 if (String.IsNullOrEmpty(errorType))
                 {
-                    _CallbackInvocations.Add(1, cb, oc);
+                    _CallbackInvocations!.Add(1, cb, oc);
                 }
                 else
                 {
-                    _CallbackInvocations.Add(1, cb, oc, new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeErrorType, errorType));
+                    _CallbackInvocations!.Add(1, cb, oc, Tag(S3ServerTelemetryNames.AttributeErrorType, errorType));
                 }
 
-                _CallbackDuration.Record(seconds, cb, oc);
+                _CallbackDuration!.Record(seconds, cb, oc);
             }
             catch (Exception)
             {
@@ -261,10 +261,10 @@ namespace SharpS3
 
             try
             {
-                KeyValuePair<string, object> ver = new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeSignatureVersion, version);
-                KeyValuePair<string, object> oc = new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeOutcome, outcome);
-                _SignatureValidations.Add(1, ver, oc);
-                _SignatureDuration.Record(seconds, ver, oc);
+                var ver = Tag(S3ServerTelemetryNames.AttributeSignatureVersion, version);
+                var oc = Tag(S3ServerTelemetryNames.AttributeOutcome, outcome);
+                _SignatureValidations!.Add(1, ver, oc);
+                _SignatureDuration!.Record(seconds, ver, oc);
             }
             catch (Exception)
             {
@@ -277,10 +277,10 @@ namespace SharpS3
 
             try
             {
-                _Errors.Add(
+                _Errors!.Add(
                     1,
-                    new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeErrorType, errorType),
-                    new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeStage, stage));
+                    Tag(S3ServerTelemetryNames.AttributeErrorType, errorType),
+                    Tag(S3ServerTelemetryNames.AttributeStage, stage));
             }
             catch (Exception)
             {
@@ -293,7 +293,7 @@ namespace SharpS3
 
             try
             {
-                _ObjectSize.Record(bytes, new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeOperation, operation));
+                _ObjectSize!.Record(bytes, new KeyValuePair<string, object?>(S3ServerTelemetryNames.AttributeOperation, operation));
             }
             catch (Exception)
             {
@@ -306,7 +306,7 @@ namespace SharpS3
 
             try
             {
-                _LifecycleEvents.Add(1, new KeyValuePair<string, object>(S3ServerTelemetryNames.AttributeLifecycleEvent, lifecycleEvent));
+                _LifecycleEvents!.Add(1, new KeyValuePair<string, object?>(S3ServerTelemetryNames.AttributeLifecycleEvent, lifecycleEvent));
             }
             catch (Exception)
             {
@@ -320,7 +320,7 @@ namespace SharpS3
             return (double)elapsed / Stopwatch.Frequency;
         }
 
-        internal static string ErrorTypeOf(Exception e)
+        internal static string? ErrorTypeOf(Exception? e)
         {
             if (e == null) return null;
             if (e is S3Exception s3e && s3e.Error != null) return s3e.Error.Code.ToString();
@@ -337,6 +337,7 @@ namespace SharpS3
 
             _Meter?.Dispose();
             _Source?.Dispose();
+            GC.SuppressFinalize(this);
         }
 
         #endregion
@@ -346,24 +347,24 @@ namespace SharpS3
         private Histogram<double> CreateDurationHistogram(string name, string description)
         {
 #if NET9_0_OR_GREATER
-            return _Meter.CreateHistogram<double>(name, "s", description, null, new InstrumentAdvice<double> { HistogramBucketBoundaries = _DurationBoundaries });
+            return _Meter!.CreateHistogram<double>(name, "s", description, null, new InstrumentAdvice<double> { HistogramBucketBoundaries = _DurationBoundaries });
 #else
-            return _Meter.CreateHistogram<double>(name, "s", description);
+            return _Meter!.CreateHistogram<double>(name, "s", description);
 #endif
         }
 
         private Histogram<long> CreateSizeHistogram(string name, string description)
         {
 #if NET9_0_OR_GREATER
-            return _Meter.CreateHistogram<long>(name, "By", description, null, new InstrumentAdvice<long> { HistogramBucketBoundaries = _SizeBoundaries });
+            return _Meter!.CreateHistogram<long>(name, "By", description, null, new InstrumentAdvice<long> { HistogramBucketBoundaries = _SizeBoundaries });
 #else
-            return _Meter.CreateHistogram<long>(name, "By", description);
+            return _Meter!.CreateHistogram<long>(name, "By", description);
 #endif
         }
 
         private static IEnumerable<Measurement<int>> ObserveFlag(Func<SharpS3Settings> serverSettings, Func<SharpS3Settings, bool> selector)
         {
-            SharpS3Settings settings = null;
+            SharpS3Settings? settings = null;
 
             try
             {
@@ -379,7 +380,7 @@ namespace SharpS3
 
         private static IEnumerable<Measurement<long>> ObserveMaxPutObjectSize(Func<SharpS3Settings> serverSettings)
         {
-            SharpS3Settings settings = null;
+            SharpS3Settings? settings = null;
 
             try
             {
@@ -395,7 +396,7 @@ namespace SharpS3
 
         private static IEnumerable<Measurement<long>> ObserveMaxUploadPartSize(Func<SharpS3Settings> serverSettings)
         {
-            SharpS3Settings settings = null;
+            SharpS3Settings? settings = null;
 
             try
             {
@@ -411,7 +412,7 @@ namespace SharpS3
 
         private static IEnumerable<Measurement<long>> ObserveMaxXmlPayloadSize(Func<SharpS3Settings> serverSettings)
         {
-            SharpS3Settings settings = null;
+            SharpS3Settings? settings = null;
 
             try
             {
@@ -445,15 +446,15 @@ namespace SharpS3
             try
             {
                 assembly = assembly ?? typeof(S3ServerTelemetry).Assembly;
-                AssemblyInformationalVersionAttribute info = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
-                string version = info?.InformationalVersion;
+                AssemblyInformationalVersionAttribute? info = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
+                string? version = info?.InformationalVersion;
 
                 if (String.IsNullOrEmpty(version))
                     version = assembly.GetName()?.Version?.ToString();
                 if (String.IsNullOrEmpty(version))
                     return "unknown";
 
-                int plus = version.IndexOf('+');
+                int plus = version!.IndexOf('+');
                 if (plus > 0) version = version.Substring(0, plus);
                 return version;
             }

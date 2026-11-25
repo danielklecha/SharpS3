@@ -90,7 +90,7 @@ public abstract class SharpS3IntegrationTestBase
 
     protected static S3ServerResponse CreateXmlResponse<T>(int statusCode, T model, params (string Key, string Value)[] headers)
     {
-        string xml = SerializationHelper.SerializeXml(model, true);
+        string xml = SerializationHelper.SerializeXml(model!, true);
         byte[] bytes = Encoding.UTF8.GetBytes(xml);
         var resp = new S3ServerResponse
         {

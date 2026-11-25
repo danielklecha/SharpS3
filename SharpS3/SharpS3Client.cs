@@ -29,6 +29,11 @@ public class SharpS3Client : ISharpS3Client
     private readonly SharpS3ClientOptions _options;
     private bool _disposed;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SharpS3Client"/> class with client options and an optional HTTP client.
+    /// </summary>
+    /// <param name="options">Configuration options for the S3 client.</param>
+    /// <param name="httpClient">Optional custom <see cref="HttpClient"/> instance to use for HTTP requests.</param>
     public SharpS3Client(SharpS3ClientOptions options, HttpClient? httpClient = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
@@ -51,7 +56,7 @@ public class SharpS3Client : ISharpS3Client
     {
         using var response = await SendRequestAsync(HttpMethod.Get, bucket: null, key: null, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<ListAllMyBucketsResult>(xml);
     }
 
@@ -97,7 +102,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "location", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<LocationConstraint>(xml);
     }
 
@@ -108,7 +113,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "acl", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<AccessControlPolicy>(xml);
     }
 
@@ -131,7 +136,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "tagging", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<Tagging>(xml);
     }
 
@@ -163,7 +168,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "versioning", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<VersioningConfiguration>(xml);
     }
 
@@ -186,7 +191,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "website", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<WebsiteConfiguration>(xml);
     }
 
@@ -218,7 +223,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "logging", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<BucketLoggingStatus>(xml);
     }
 
@@ -260,21 +265,29 @@ public class SharpS3Client : ISharpS3Client
             completionOption: HttpCompletionOption.ResponseHeadersRead,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
 #if NET8_0_OR_GREATER
-        var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
 #else
-        var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
 #endif
-        long contentLength = response.Content.Headers.ContentLength ?? 0;
-        string? contentType = response.Content.Headers.ContentType?.MediaType;
-        string? eTag = response.Headers.ETag?.Tag ?? GetHeaderValue(response.Headers, "ETag");
-        DateTimeOffset? lastModified = response.Content.Headers.LastModified;
+            long contentLength = response.Content.Headers.ContentLength ?? 0;
+            string? contentType = response.Content.Headers.ContentType?.MediaType;
+            string? eTag = response.Headers.ETag?.Tag ?? GetHeaderValue(response.Headers, "ETag");
+            DateTimeOffset? lastModified = response.Content.Headers.LastModified;
 
-        var metadata = ExtractMetadata(response);
+            var metadata = ExtractMetadata(response);
 
-        return new S3ObjectResponse(response, stream, contentLength, contentType, eTag, lastModified, metadata);
+            return new S3ObjectResponse(response, stream, contentLength, contentType, eTag, lastModified, metadata);
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
     }
 
     /// <inheritdoc />
@@ -320,6 +333,10 @@ public class SharpS3Client : ISharpS3Client
         if (content == null) throw new ArgumentNullException(nameof(content));
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(contentType))
+        {
+            headers["Content-Type"] = contentType!;
+        }
         AddMetadataHeaders(headers, metadata);
 
         using var httpContent = new StreamContent(new NonDisposingStream(content));
@@ -402,7 +419,7 @@ public class SharpS3Client : ISharpS3Client
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string respXml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string respXml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<DeleteResult>(respXml);
     }
 
@@ -433,7 +450,7 @@ public class SharpS3Client : ISharpS3Client
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<CopyObjectResult>(xml);
     }
 
@@ -453,25 +470,26 @@ public class SharpS3Client : ISharpS3Client
             { "list-type", "2" }
         };
 
-        if (!string.IsNullOrEmpty(prefix)) query["prefix"] = prefix;
-        if (!string.IsNullOrEmpty(continuationToken)) query["continuation-token"] = continuationToken;
+        if (!string.IsNullOrEmpty(prefix)) query["prefix"] = prefix!;
+        if (!string.IsNullOrEmpty(continuationToken)) query["continuation-token"] = continuationToken!;
         if (maxKeys.HasValue) query["max-keys"] = maxKeys.Value.ToString(CultureInfo.InvariantCulture);
-        if (!string.IsNullOrEmpty(delimiter)) query["delimiter"] = delimiter;
+        if (!string.IsNullOrEmpty(delimiter)) query["delimiter"] = delimiter!;
 
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<ListBucketResult>(xml);
     }
 
 #if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
+    /// <inheritdoc />
     public async IAsyncEnumerable<ObjectMetadata> ListAllObjectsAsync(
         string bucket,
         string? prefix = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         string? continuationToken = null;
-        do
+        while (true)
         {
             var result = await ListObjectsV2Async(bucket, prefix, continuationToken, cancellationToken: cancellationToken).ConfigureAwait(false);
             if (result.Contents != null)
@@ -482,8 +500,13 @@ public class SharpS3Client : ISharpS3Client
                 }
             }
 
-            continuationToken = result.IsTruncated ? result.NextContinuationToken : null;
-        } while (!string.IsNullOrEmpty(continuationToken));
+            if (!result.IsTruncated || string.IsNullOrEmpty(result.NextContinuationToken))
+            {
+                break;
+            }
+
+            continuationToken = result.NextContinuationToken;
+        }
     }
 #endif
 
@@ -498,7 +521,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "tagging", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<Tagging>(xml);
     }
 
@@ -542,7 +565,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "legal-hold", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<LegalHold>(xml);
     }
 
@@ -569,7 +592,7 @@ public class SharpS3Client : ISharpS3Client
         var query = new Dictionary<string, string> { { "retention", "" } };
         using var response = await SendRequestAsync(HttpMethod.Get, bucket, key, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<Retention>(xml);
     }
 
@@ -668,7 +691,7 @@ public class SharpS3Client : ISharpS3Client
                 pathBuilder.Append('/').Append(Uri.EscapeDataString(segments[i]));
             }
         }
-        builder.Path = pathBuilder.ToString();
+        builder.Path = pathBuilder.Length > 0 ? pathBuilder.ToString() : "/";
 
         // If no credentials configured, return unauthenticated URL
         if (string.IsNullOrEmpty(_options.AccessKey) || string.IsNullOrEmpty(_options.SecretKey))
@@ -726,12 +749,8 @@ public class SharpS3Client : ISharpS3Client
         string stringToSign = $"AWS4-HMAC-SHA256\n{timestamp}\n{date}/{region}/s3/aws4_request\n{hexCanonicalHash}";
 
         // Calculate signature
-        byte[] kSigning = GetSignatureKey(_options.SecretKey, date, region, "s3");
-        byte[] signatureBytes;
-        using (var hmac = new HMACSHA256(kSigning))
-        {
-            signatureBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(stringToSign));
-        }
+        byte[] kSigning = AwsSignatureV4.DeriveSigningKey(_options.SecretKey!, date, region, "s3");
+        byte[] signatureBytes = AwsSignatureV4.HmacSha256(kSigning, Encoding.UTF8.GetBytes(stringToSign));
         string signature = BitConverter.ToString(signatureBytes).Replace("-", "").ToLowerInvariant();
 
         builder.Query = $"{canonicalQuery}&X-Amz-Signature={signature}";
@@ -752,6 +771,10 @@ public class SharpS3Client : ISharpS3Client
         if (string.IsNullOrWhiteSpace(key)) throw new ArgumentNullException(nameof(key));
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(contentType))
+        {
+            headers["Content-Type"] = contentType!;
+        }
         AddMetadataHeaders(headers, metadata);
 
         var query = new Dictionary<string, string> { { "uploads", "" } };
@@ -764,7 +787,7 @@ public class SharpS3Client : ISharpS3Client
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<InitiateMultipartUploadResult>(xml);
     }
 
@@ -863,7 +886,7 @@ public class SharpS3Client : ISharpS3Client
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string respXml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string respXml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<CompleteMultipartUploadResult>(respXml);
     }
 
@@ -944,7 +967,7 @@ public class SharpS3Client : ISharpS3Client
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<CopyPartResult>(xml);
     }
 
@@ -979,7 +1002,7 @@ public class SharpS3Client : ISharpS3Client
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<ListPartsResult>(xml);
     }
 
@@ -1000,10 +1023,10 @@ public class SharpS3Client : ISharpS3Client
             { "uploads", "" }
         };
 
-        if (!string.IsNullOrEmpty(prefix)) query["prefix"] = prefix;
-        if (!string.IsNullOrEmpty(delimiter)) query["delimiter"] = delimiter;
-        if (!string.IsNullOrEmpty(keyMarker)) query["key-marker"] = keyMarker;
-        if (!string.IsNullOrEmpty(uploadIdMarker)) query["upload-id-marker"] = uploadIdMarker;
+        if (!string.IsNullOrEmpty(prefix)) query["prefix"] = prefix!;
+        if (!string.IsNullOrEmpty(delimiter)) query["delimiter"] = delimiter!;
+        if (!string.IsNullOrEmpty(keyMarker)) query["key-marker"] = keyMarker!;
+        if (!string.IsNullOrEmpty(uploadIdMarker)) query["upload-id-marker"] = uploadIdMarker!;
         if (maxUploads.HasValue)
             query["max-uploads"] = maxUploads.Value.ToString(CultureInfo.InvariantCulture);
 
@@ -1015,7 +1038,7 @@ public class SharpS3Client : ISharpS3Client
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        string xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string xml = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         return SerializationHelper.DeserializeXml<ListMultipartUploadsResult>(xml);
     }
 
@@ -1052,6 +1075,14 @@ public class SharpS3Client : ISharpS3Client
                 if (kvp.Key.Equals("Range", StringComparison.OrdinalIgnoreCase))
                 {
                     request.Headers.TryAddWithoutValidation("Range", kvp.Value);
+                }
+                else if (kvp.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (request.Content == null)
+                    {
+                        request.Content = new ByteArrayContent(Array.Empty<byte>());
+                    }
+                    request.Content.Headers.TryAddWithoutValidation("Content-Type", kvp.Value);
                 }
                 else
                 {
@@ -1129,7 +1160,7 @@ public class SharpS3Client : ISharpS3Client
 
     private void SignRequest(HttpRequestMessage request, Uri uri, HttpMethod method)
     {
-        string timestamp = DateTime.UtcNow.ToString(Constants.AmazonTimestampFormatCompact);
+        string timestamp = DateTime.UtcNow.ToString(Constants.AmazonTimestampFormatCompact, CultureInfo.InvariantCulture);
         request.Headers.TryAddWithoutValidation("x-amz-date", timestamp);
 
         string contentSha256 = "UNSIGNED-PAYLOAD";
@@ -1179,24 +1210,18 @@ public class SharpS3Client : ISharpS3Client
         request.Headers.TryAddWithoutValidation("Authorization", sigResult.AuthorizationHeader);
     }
 
-    private static byte[] GetSignatureKey(string key, string dateStamp, string regionName, string serviceName)
-    {
-        byte[] kSecret = Encoding.UTF8.GetBytes("AWS4" + key);
-        byte[] kDate = HmacSha256(kSecret, dateStamp);
-        byte[] kRegion = HmacSha256(kDate, regionName);
-        byte[] kService = HmacSha256(kRegion, serviceName);
-        return HmacSha256(kService, "aws4_request");
-    }
-
-    private static byte[] HmacSha256(byte[] key, string data)
-    {
-        using var hmac = new HMACSHA256(key);
-        return hmac.ComputeHash(Encoding.UTF8.GetBytes(data));
-    }
-
     /// <summary>
     /// Ensures that the HTTP response indicates success, throwing a <see cref="SharpS3ClientException"/> if an error occurred.
     /// </summary>
+    private static async Task<string> ReadContentStringAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+#if NET5_0_OR_GREATER
+        return await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+#else
+        return await content.ReadAsStringAsync().ConfigureAwait(false);
+#endif
+    }
+
     internal static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken = default)
     {
         if (response.IsSuccessStatusCode) return;
@@ -1204,11 +1229,7 @@ public class SharpS3Client : ISharpS3Client
         string content = string.Empty;
         if (response.Content != null)
         {
-#if NET5_0_OR_GREATER
-            content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-#else
-            content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-#endif
+            content = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
         }
 
         if (!string.IsNullOrWhiteSpace(content))
@@ -1293,6 +1314,7 @@ public class SharpS3Client : ISharpS3Client
                 _httpClient.Dispose();
             }
             _disposed = true;
+            GC.SuppressFinalize(this);
         }
     }
 
@@ -1325,6 +1347,7 @@ public class SharpS3Client : ISharpS3Client
         protected override void Dispose(bool disposing)
         {
             // Do not dispose inner stream
+            base.Dispose(disposing);
         }
     }
 }

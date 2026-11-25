@@ -97,6 +97,10 @@ public class Sha256PayloadVerifyingStream : Stream
             _Hasher.AppendData(buffer, offset, read);
             _BytesRead += read;
         }
+        else if (!_Verified)
+        {
+            Verify();
+        }
         return read;
     }
 
@@ -109,6 +113,10 @@ public class Sha256PayloadVerifyingStream : Stream
         {
             _Hasher.AppendData(buffer, offset, read);
             _BytesRead += read;
+        }
+        else if (!_Verified)
+        {
+            Verify();
         }
         return read;
     }
@@ -124,6 +132,10 @@ public class Sha256PayloadVerifyingStream : Stream
             _Hasher.AppendData(buffer.Slice(0, read));
             _BytesRead += read;
         }
+        else if (!_Verified)
+        {
+            Verify();
+        }
         return read;
     }
 
@@ -136,6 +148,10 @@ public class Sha256PayloadVerifyingStream : Stream
         {
             _Hasher.AppendData(buffer.Span.Slice(0, read));
             _BytesRead += read;
+        }
+        else if (!_Verified)
+        {
+            Verify();
         }
         return read;
     }

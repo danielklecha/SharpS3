@@ -242,18 +242,18 @@ namespace SharpS3.Models
         {
             if (String.IsNullOrEmpty(name)) throw new ArgumentNullException(nameof(name));
             Name = name;
-            Prefix = prefix;
-            KeyMarker = keyMarker;
-            VersionIdMarker = versionIdMarker;
+            Prefix = prefix!;
+            KeyMarker = keyMarker!;
+            VersionIdMarker = versionIdMarker!;
             MaxKeys = maxKeys;
             IsTruncated = isTruncated;
             if (versions != null) Versions = versions;
             if (deleteMarkers != null) DeleteMarkers = deleteMarkers;
-            NextKeyMarker = nextKeyMarker;
-            NextVersionIdMarker = nextVersionIdMarker;
-            Delimiter = delimiter;
+            NextKeyMarker = nextKeyMarker!;
+            NextVersionIdMarker = nextVersionIdMarker!;
+            Delimiter = delimiter!;
             if (commonPrefixes != null) CommonPrefixes = commonPrefixes;
-            EncodingType = encodingType;
+            EncodingType = encodingType!;
             BucketRegion = bucketRegion;
         }
 

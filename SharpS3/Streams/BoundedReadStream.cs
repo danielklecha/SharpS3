@@ -156,6 +156,7 @@ public class BoundedReadStream : Stream
     }
 
 #if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
+    /// <inheritdoc />
     public override int Read(Span<byte> buffer)
     {
         if (buffer.Length <= 0) return 0;
@@ -185,6 +186,7 @@ public class BoundedReadStream : Stream
         return read;
     }
 
+    /// <inheritdoc />
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         if (buffer.Length <= 0) return 0;
@@ -214,6 +216,7 @@ public class BoundedReadStream : Stream
         return read;
     }
 
+    /// <inheritdoc />
     public override async ValueTask DisposeAsync()
     {
         if (!_LeaveOpen)

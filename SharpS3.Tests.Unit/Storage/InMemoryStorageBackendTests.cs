@@ -700,12 +700,12 @@ public partial class InMemoryStorageBackendTests
 
         using var emptyObj = await backend.GetObjectAsync("stream-opt-b", "empty.dat");
         emptyObj.ContentLength.Should().Be(0);
-        emptyObj.ContentType.Should().Be("binary/octet-stream");
+        emptyObj.ContentType.Should().Be(Constants.ContentTypeOctetStream);
 
-        // 2. ContentType branches: "" -> "binary/octet-stream", "image/png" -> "image/png"
+        // 2. ContentType branches: "" -> Constants.ContentTypeOctetStream, "image/png" -> "image/png"
         await backend.PutObjectAsync("stream-opt-b", "empty-str.dat", Stream.Null, 0, "");
         using var emptyStrObj = await backend.GetObjectAsync("stream-opt-b", "empty-str.dat");
-        emptyStrObj.ContentType.Should().Be("binary/octet-stream");
+        emptyStrObj.ContentType.Should().Be(Constants.ContentTypeOctetStream);
 
         await backend.PutObjectAsync("stream-opt-b", "image.png", new MemoryStream(new byte[] { 1 }), 1, "image/png");
         using var imgObj = await backend.GetObjectAsync("stream-opt-b", "image.png");
@@ -811,4 +811,497 @@ public partial class InMemoryStorageBackendTests
         var actCopyPartTooLarge = () => backend.UploadPartCopyAsync("src-mp-b", "src.bin", "mp-life-b", "file2.bin", init2.UploadId, 1);
         await actCopyPartTooLarge.Should().ThrowAsync<S3Exception>().Where(e => e.Error.Code == ErrorCode.EntityTooLarge);
     }
+
+    [TestMethod]
+    public async Task CopyObjectAsync_WithTags_CopiesTags()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketAsync("tag-src-b", null);
+        await backend.CreateBucketAsync("tag-dst-b", null);
+        await backend.PutObjectAsync("tag-src-b", "orig.txt", new MemoryStream(new byte[] { 1, 2 }), 2, "text/plain");
+        var tagging = new Tagging
+        {
+            Tags = new TagSet
+            {
+                Tags = new List<Tag> { new Tag("Env", "Prod") }
+            }
+        };
+        await backend.SetObjectTagsAsync("tag-src-b", "orig.txt", tagging);
+
+        var copyRes = await backend.CopyObjectAsync("tag-src-b", "orig.txt", "tag-dst-b", "copied.txt");
+        copyRes.Should().NotBeNull();
+
+        var dstTags = await backend.GetObjectTagsAsync("tag-dst-b", "copied.txt");
+        dstTags.Tags.Tags.Should().ContainSingle(t => t.Key == "Env" && t.Value == "Prod");
+    }
+
+    #region Security-Remediation-InMemory-Tests
+
+    [TestMethod]
+    public async Task MultipartUpload_CrossTenant_InMemory_BucketMismatch_ThrowsNoSuchUpload()
+    {
+        var memBackend = new InMemoryStorageBackend();
+        await memBackend.CreateBucketAsync("tenant-a", null);
+        await memBackend.CreateBucketAsync("tenant-b", null);
+
+        var init = await memBackend.CreateMultipartUploadAsync("tenant-a", "doc.txt");
+
+        using var partData = new MemoryStream(new byte[] { 1, 2 });
+        Func<Task> actPart = async () => await memBackend.UploadPartAsync("tenant-b", "doc.txt", init.UploadId, 1, partData, 2);
+        (await actPart.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
+    }
+
+    [TestMethod]
+    public async Task InMemoryStorageBackend_Validation_And_Multipart_Branches()
+    {
+        var mem = new InMemoryStorageBackend();
+        await mem.CreateBucketAsync("mem-bucket", null);
+        var init = await mem.CreateMultipartUploadAsync("mem-bucket", "item.bin");
+
+        // Invalid part numbers < 1 or > 10000 on UploadPartAsync
+        using var stream1 = new MemoryStream(new byte[] { 1 });
+        Func<Task> actZero = async () => await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 0, stream1, 1);
+        (await actZero.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
+
+        using var stream2 = new MemoryStream(new byte[] { 1 });
+        Func<Task> actLarge = async () => await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 10001, stream2, 1);
+        (await actLarge.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
+
+        // Upload valid parts 1 and 2
+        using var streamPart1 = new MemoryStream(new byte[] { 10, 20 });
+        string etag1 = await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 1, streamPart1, 2);
+        using var streamPart2 = new MemoryStream(new byte[] { 30, 40 });
+        string etag2 = await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 2, streamPart2, 2);
+
+        // CompleteMultipartUpload with bad order [2, 1]
+        var badOrder = new CompleteMultipartUpload
+        {
+            Parts = new List<Part>
+            {
+                new Part { PartNumber = 2, ETag = etag2 },
+                new Part { PartNumber = 1, ETag = etag1 }
+            }
+        };
+        Func<Task> actOrder = async () => await mem.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, badOrder);
+        (await actOrder.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidPartOrder);
+
+        // CompleteMultipartUpload with missing part
+        var missingPart = new CompleteMultipartUpload
+        {
+            Parts = new List<Part>
+            {
+                new Part { PartNumber = 1, ETag = etag1 },
+                new Part { PartNumber = 5, ETag = etag2 }
+            }
+        };
+        Func<Task> actMissing = async () => await mem.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, missingPart);
+        (await actMissing.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidPart);
+
+        // CompleteMultipartUpload with ETag mismatch and ValidatePartETags enabled
+        mem.ValidatePartETags = true;
+        var mismatchedEtag = new CompleteMultipartUpload
+        {
+            Parts = new List<Part>
+            {
+                new Part { PartNumber = 1, ETag = "\"wrong-etag\"" },
+                new Part { PartNumber = 2, ETag = etag2 }
+            }
+        };
+        Func<Task> actEtag = async () => await mem.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, mismatchedEtag);
+        (await actEtag.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidPart);
+    }
+
+    [TestMethod]
+    public async Task InMemoryBackend_CompleteMultipartUpload_NullPartsVariations()
+    {
+        var memBackend = new InMemoryStorageBackend();
+        await memBackend.CreateBucketAsync("mem-bkt", null);
+        var init = await memBackend.CreateMultipartUploadAsync("mem-bkt", "obj.bin");
+        await memBackend.UploadPartAsync("mem-bkt", "obj.bin", init.UploadId, 1, new MemoryStream(new byte[] { 1 }), 1);
+
+        // parts == null
+        var res1 = await memBackend.CompleteMultipartUploadAsync("mem-bkt", "obj.bin", init.UploadId, null!);
+        res1.Bucket.Should().Be("mem-bkt");
+
+        // parts.Parts == null
+        var init2 = await memBackend.CreateMultipartUploadAsync("mem-bkt", "obj2.bin");
+        await memBackend.UploadPartAsync("mem-bkt", "obj2.bin", init2.UploadId, 1, new MemoryStream(new byte[] { 1 }), 1);
+
+        var res2 = await memBackend.CompleteMultipartUploadAsync("mem-bkt", "obj2.bin", init2.UploadId, new CompleteMultipartUpload { Parts = null! });
+        res2.Bucket.Should().Be("mem-bkt");
+    }
+
+    #endregion
+
+
+
+    #region Relocated-InMemory-Test
+
+    [TestMethod]
+    public async Task InMemoryStorageBackend_CompleteMultipartUpload_CompositeETag_And_ReadOnlyStream()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketAsync("test-bucket", null);
+
+        // Test GetObject returns read-only MemoryStream
+        byte[] objBytes = Encoding.UTF8.GetBytes("hello");
+        using (var putStream = new MemoryStream(objBytes))
+        {
+            await backend.PutObjectAsync("test-bucket", "obj.txt", putStream, objBytes.Length, "text/plain");
+        }
+        var getObj = await backend.GetObjectAsync("test-bucket", "obj.txt");
+        getObj.Stream.CanWrite.Should().BeFalse();
+        Action writeAttempt = () => getObj.Stream.WriteByte(0xFF);
+        writeAttempt.Should().Throw<NotSupportedException>();
+
+        // Test multipart upload composite ETag
+        var init = await backend.CreateMultipartUploadAsync("test-bucket", "large.bin");
+        byte[] part1Bytes = Encoding.UTF8.GetBytes("part1-data");
+        byte[] part2Bytes = Encoding.UTF8.GetBytes("part2-data");
+
+        using var p1 = new MemoryStream(part1Bytes);
+        using var p2 = new MemoryStream(part2Bytes);
+        string etag1 = await backend.UploadPartAsync("test-bucket", "large.bin", init.UploadId, 1, p1, part1Bytes.Length);
+        string etag2 = await backend.UploadPartAsync("test-bucket", "large.bin", init.UploadId, 2, p2, part2Bytes.Length);
+
+        var complete = new CompleteMultipartUpload
+        {
+            Parts = new List<Part>
+            {
+                new Part { PartNumber = 1, ETag = etag1 },
+                new Part { PartNumber = 2, ETag = etag2 }
+            }
+        };
+
+        var compRes = await backend.CompleteMultipartUploadAsync("test-bucket", "large.bin", init.UploadId, complete);
+        compRes.ETag.Should().EndWith("-2\"");
+    }
+
+    #endregion
+
+
+    #region Relocated-Deep-InMemory-Test
+
+    [TestMethod]
+    public async Task InMemory_ListObjects_Delimiter_Prefixes_Pagination_And_Limits()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketAsync("list-bucket", null);
+
+        var keys = new[]
+        {
+            "root1.txt",
+            "folderA/fileA1.txt",
+            "folderA/fileA2.txt",
+            "folderB/fileB1.txt",
+            "folderB/sub/fileBsub.txt"
+        };
+
+        foreach (var k in keys)
+        {
+            using var ms = new MemoryStream(Encoding.UTF8.GetBytes("content-" + k));
+            await backend.PutObjectAsync("list-bucket", k, ms, ms.Length, "text/plain");
+        }
+
+        // 1. List with delimiter="/" and empty prefix (V2)
+        var qParamsV2 = new Dictionary<string, string> { ["list-type"] = "2", ["delimiter"] = "/" };
+        var reqDelimV2 = new S3Request("GET", "/list-bucket", qParamsV2, new Dictionary<string, string[]>(), Stream.Null);
+        reqDelimV2.RequestType = S3RequestType.BucketRead;
+        reqDelimV2.Bucket = "list-bucket";
+        reqDelimV2.Delimiter = "/";
+        reqDelimV2.MaxKeys = 1000;
+
+        var listV2 = await backend.ListObjectsAsync("list-bucket", reqDelimV2);
+        listV2.Contents.Should().ContainSingle(c => c.Key == "root1.txt");
+        listV2.CommonPrefixes.Select(cp => cp.Prefix).Should().BeEquivalentTo(new[] { "folderA/", "folderB/" });
+        listV2.KeyCount.Should().Be(3);
+
+        // 2. Truncated listing with MaxKeys = 1 (V2 pagination)
+        reqDelimV2.MaxKeys = 1;
+        var truncListV2 = await backend.ListObjectsAsync("list-bucket", reqDelimV2);
+        truncListV2.IsTruncated.Should().BeTrue();
+        truncListV2.NextContinuationToken.Should().NotBeNullOrEmpty();
+
+        // 3. Truncated listing with MaxKeys = 1 (V1 pagination)
+        var qParamsV1 = new Dictionary<string, string> { ["delimiter"] = "/" };
+        var reqDelimV1 = new S3Request("GET", "/list-bucket", qParamsV1, new Dictionary<string, string[]>(), Stream.Null);
+        reqDelimV1.RequestType = S3RequestType.BucketRead;
+        reqDelimV1.Bucket = "list-bucket";
+        reqDelimV1.Delimiter = "/";
+        reqDelimV1.MaxKeys = 1;
+
+        var truncListV1 = await backend.ListObjectsAsync("list-bucket", reqDelimV1);
+        truncListV1.IsTruncated.Should().BeTrue();
+        truncListV1.NextMarker.Should().NotBeNullOrEmpty();
+
+        // 4. ListObjectVersionsAsync
+        var versions = await backend.ListObjectVersionsAsync("list-bucket");
+        versions.Versions.Count.Should().Be(5);
+
+        // 5. ListMultipartUploadsAsync with active uploads
+        var init1 = await backend.CreateMultipartUploadAsync("list-bucket", "upload1.bin");
+        var init2 = await backend.CreateMultipartUploadAsync("list-bucket", "upload2.bin");
+
+        var uploads = await backend.ListMultipartUploadsAsync("list-bucket");
+        uploads.Uploads.Count.Should().Be(2);
+
+        // 6. PutObjectAsync and UploadPartAsync with contentLength <= 0 (stream to end)
+        using var streamUnknownLen = new MemoryStream(new byte[] { 10, 20, 30 });
+        string etagZeroLen = await backend.PutObjectAsync("list-bucket", "stream-put.bin", streamUnknownLen, 0, "application/octet-stream");
+        etagZeroLen.Should().NotBeNullOrEmpty();
+
+        using var partStreamUnknownLen = new MemoryStream(new byte[] { 40, 50, 60 });
+        string partResp = await backend.UploadPartAsync("list-bucket", "upload1.bin", init1.UploadId, 1, partStreamUnknownLen, 0);
+        partResp.Should().NotBeNullOrEmpty();
+    }
+
+    #endregion
+
+
+    #region Relocated-Edge-InMemory-Test
+
+    [TestMethod]
+    public async Task InMemoryBackend_EdgeCases_And_Rejections()
+    {
+        var backend = new InMemoryStorageBackend();
+
+        // 1. Bucket operations on non-existent bucket
+        var actNoSuchBucket = async () => await backend.GetObjectAsync("ghost-bucket", "file.txt");
+        (await actNoSuchBucket.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
+
+        await backend.CreateBucketAsync("test-bucket", null);
+        (await backend.BucketExistsAsync("test-bucket")).Should().BeTrue();
+
+        // 2. Deleting non-empty bucket throws BucketNotEmpty
+        using var putData = new MemoryStream(new byte[] { 1, 2, 3 });
+        await backend.PutObjectAsync("test-bucket", "obj1", putData, 3, "text/plain");
+        var actDeleteNonEmpty = async () => await backend.DeleteBucketAsync("test-bucket");
+        (await actDeleteNonEmpty.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.BucketNotEmpty);
+
+        // Delete object so bucket becomes empty, then delete bucket
+        await backend.DeleteObjectAsync("test-bucket", "obj1");
+        await backend.DeleteBucketAsync("test-bucket");
+        (await backend.BucketExistsAsync("test-bucket")).Should().BeFalse();
+
+        // Re-create bucket
+        await backend.CreateBucketAsync("test-bucket", null);
+
+        // 3. NoSuchKey
+        var actNoSuchKey = async () => await backend.GetObjectAsync("test-bucket", "ghost.txt");
+        (await actNoSuchKey.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
+
+        // 4. Multipart operations on non-existent upload
+        var actNoSuchUpload = async () => await backend.UploadPartAsync("test-bucket", "ghost.txt", "fake-up", 1, Stream.Null, 0);
+        (await actNoSuchUpload.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
+
+        var actCompleteNoSuchUpload = async () => await backend.CompleteMultipartUploadAsync(
+            "test-bucket", "ghost.txt", "fake-up", new CompleteMultipartUpload());
+        (await actCompleteNoSuchUpload.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
+
+        var actAbortNoSuchUpload = async () => await backend.AbortMultipartUploadAsync("test-bucket", "ghost.txt", "fake-up");
+        (await actAbortNoSuchUpload.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
+
+        // 5. Invalid range on GetObjectAsync
+        using var putObj = new MemoryStream(new byte[] { 1, 2, 3, 4, 5 });
+        await backend.PutObjectAsync("test-bucket", "data.txt", putObj, 5, "text/plain");
+
+        var actInvalidRange1 = async () => await backend.GetObjectAsync("test-bucket", "data.txt", rangeStart: 10, rangeEnd: 5);
+        (await actInvalidRange1.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidRange);
+
+        var actInvalidRange2 = async () => await backend.GetObjectAsync("test-bucket", "data.txt", rangeStart: 20, rangeEnd: 30);
+        (await actInvalidRange2.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidRange);
+
+        // 6. Multipart completion and invalid range on UploadPartCopy
+        var init = await backend.CreateMultipartUploadAsync("test-bucket", "multi.txt");
+
+        var actCopyInvalidRange = async () => await backend.UploadPartCopyAsync("test-bucket", "data.txt", "test-bucket", "multi.txt", init.UploadId, 1, rangeStart: 10, rangeEnd: 2);
+        (await actCopyInvalidRange.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidRange);
+
+        var completeRes = await backend.CompleteMultipartUploadAsync("test-bucket", "multi.txt", init.UploadId, new CompleteMultipartUpload());
+        completeRes.Should().NotBeNull();
+        completeRes.Key.Should().Be("multi.txt");
+    }
+
+    #endregion
+
+    #region Relocated-CoverageCompletion-InMemory-Tests
+
+    [TestMethod]
+    public async Task InMemoryStorageBackend_EdgeBranches()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketAsync("b1", null);
+
+        // GetBucketVersioningAsync on bucket with no versioning
+        var vConf = await backend.GetBucketVersioningAsync("b1");
+        vConf.Status.Should().Be(VersioningStatusEnum.Suspended);
+
+        // GetBucketLoggingAsync on bucket with no logging
+        var logConf = await backend.GetBucketLoggingAsync("b1");
+        logConf.Enabled.Should().NotBeNull();
+
+        // CopyObjectAsync NoSuchKey
+        var actCopy = () => backend.CopyObjectAsync("b1", "nonexistent", "b1", "dest");
+        await actCopy.Should().ThrowAsync<S3Exception>().Where(e => e.Error != null && e.Error.Code == ErrorCode.NoSuchKey);
+
+        // ListPartsAsync NoSuchUpload
+        var actListParts = () => backend.ListPartsAsync("b1", "key", "nonexistent-upload");
+        await actListParts.Should().ThrowAsync<S3Exception>().Where(e => e.Error != null && e.Error.Code == ErrorCode.NoSuchUpload);
+
+        // UploadPartCopyAsync NoSuchKey
+        var actUploadCopy1 = () => backend.UploadPartCopyAsync("b1", "nonexistent", "b1", "key", "upload-id", 1);
+        await actUploadCopy1.Should().ThrowAsync<S3Exception>().Where(e => e.Error != null && e.Error.Code == ErrorCode.NoSuchKey);
+
+        // UploadPartCopyAsync NoSuchUpload
+        await backend.PutObjectAsync("b1", "sourceKey", new MemoryStream(new byte[] { 1, 2, 3 }), 3, "text/plain");
+        var actUploadCopy2 = () => backend.UploadPartCopyAsync("b1", "sourceKey", "b1", "key", "nonexistent-upload", 1);
+        await actUploadCopy2.Should().ThrowAsync<S3Exception>().Where(e => e.Error != null && e.Error.Code == ErrorCode.NoSuchUpload);
+    }
+
+    [TestMethod]
+    public async Task InMemoryStorageBackend_CompleteMultipartUploadAsync_ExceedsIntMaxValue_ThrowsEntityTooLarge()
+    {
+        var backend = new InMemoryStorageBackend();
+        backend.DefaultOwner = new Owner("custom-owner", "custom");
+        backend.DefaultOwner.ID.Should().Be("custom-owner");
+
+        await backend.CreateBucketAsync("mp-huge-bucket", null);
+        var init = await backend.CreateMultipartUploadAsync("mp-huge-bucket", "huge.bin");
+
+        // Reusing the same 1MB byte array across 2100 parts so totalSizeLong exceeds int.MaxValue without allocating 2GB
+        byte[] sharedBuffer = new byte[1024 * 1024]; // 1MB
+        var upload = backend.Uploads[init.UploadId];
+        for (int i = 1; i <= 2100; i++)
+        {
+            upload.Parts[i] = new InMemoryStorageBackend.StoredPart
+            {
+                PartNumber = i,
+                Data = sharedBuffer,
+                ETag = $"\"etag-{i}\"",
+                LastModified = DateTime.UtcNow
+            };
+        }
+
+        var act = () => backend.CompleteMultipartUploadAsync("mp-huge-bucket", "huge.bin", init.UploadId, new CompleteMultipartUpload());
+        await act.Should().ThrowAsync<S3Exception>().Where(e => e.Error.Code == ErrorCode.EntityTooLarge);
+    }
+
+    [TestMethod]
+    public async Task InMemoryStorageBackend_UploadPartCopyAsync_MaxObjectSize_Enforcement()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketAsync("copy-src", null);
+        await backend.CreateBucketAsync("copy-dest", null);
+
+        byte[] srcData = new byte[20];
+        await backend.PutObjectAsync("copy-src", "data.bin", new MemoryStream(srcData), srcData.Length, "application/octet-stream");
+
+        var init = await backend.CreateMultipartUploadAsync("copy-dest", "part.bin");
+
+        backend.MaxObjectSize = 10;
+
+        // Part copy within MaxObjectSize (5 bytes <= 10)
+        var copyPartOk = await backend.UploadPartCopyAsync("copy-src", "data.bin", "copy-dest", "part.bin", init.UploadId, 1, rangeStart: 0, rangeEnd: 4);
+        copyPartOk.ETag.Should().NotBeNullOrEmpty();
+
+        // Part copy exceeding MaxObjectSize (15 bytes > 10)
+        var actTooLarge = () => backend.UploadPartCopyAsync("copy-src", "data.bin", "copy-dest", "part.bin", init.UploadId, 2, rangeStart: 0, rangeEnd: 14);
+        await actTooLarge.Should().ThrowAsync<S3Exception>().Where(e => e.Error.Code == ErrorCode.EntityTooLarge);
+
+        // Without MaxObjectSize, larger copy succeeds
+        backend.MaxObjectSize = null;
+        var copyPartNoLimit = await backend.UploadPartCopyAsync("copy-src", "data.bin", "copy-dest", "part.bin", init.UploadId, 2, rangeStart: 0, rangeEnd: 14);
+        copyPartNoLimit.ETag.Should().NotBeNullOrEmpty();
+    }
+
+    [TestMethod]
+    public async Task InMemoryStorageBackend_PopulateMetadataHeaders_And_NullMetadata_Handling()
+    {
+        // 1. Direct unit test of PopulateMetadataHeaders with null metadata
+        var payload1 = new S3ObjectPayload();
+        InMemoryStorageBackend.PopulateMetadataHeaders(payload1, null);
+        payload1.Headers.Should().BeEmpty();
+
+        // 2. Direct unit test of PopulateMetadataHeaders with prefixed and non-prefixed keys
+        var payload2 = new S3ObjectPayload();
+        var metadata = new Dictionary<string, string>
+        {
+            ["x-amz-meta-custom"] = "value1",
+            ["other"] = "value2"
+        };
+        InMemoryStorageBackend.PopulateMetadataHeaders(payload2, metadata);
+        payload2.Headers["x-amz-meta-custom"].Should().Be("value1");
+        payload2.Headers["x-amz-meta-other"].Should().Be("value2");
+
+        // 3. End-to-end integration via backend: object without metadata
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketAsync("meta-bucket", null);
+        await backend.PutObjectAsync("meta-bucket", "no-meta.txt", new MemoryStream(new byte[] { 1, 2, 3 }), 3, "text/plain");
+
+        using (var getNoMeta = await backend.GetObjectAsync("meta-bucket", "no-meta.txt"))
+        {
+            getNoMeta.Headers.Should().BeEmpty();
+        }
+
+        var metaNoMeta = await backend.GetObjectMetadataAsync("meta-bucket", "no-meta.txt");
+        metaNoMeta.Should().NotBeNull();
+        metaNoMeta!.Metadata.Should().BeEmpty();
+
+        // 4. End-to-end integration: object with metadata
+        await backend.PutObjectAsync("meta-bucket", "with-meta.txt", new MemoryStream(new byte[] { 4, 5, 6 }), 3, "text/plain", metadata);
+        using (var getWithMeta = await backend.GetObjectAsync("meta-bucket", "with-meta.txt"))
+        {
+            getWithMeta.Headers["x-amz-meta-custom"].Should().Be("value1");
+            getWithMeta.Headers["x-amz-meta-other"].Should().Be("value2");
+        }
+
+        var metaWithMeta = await backend.GetObjectMetadataAsync("meta-bucket", "with-meta.txt");
+        metaWithMeta.Should().NotBeNull();
+        metaWithMeta!.Metadata["x-amz-meta-custom"].Should().Be("value1");
+        metaWithMeta!.Metadata["other"].Should().Be("value2");
+
+        // 5. CopyObjectAsync for both null and non-null metadata
+        await backend.CopyObjectAsync("meta-bucket", "no-meta.txt", "meta-bucket", "no-meta-copy.txt");
+        var copyNoMeta = await backend.GetObjectMetadataAsync("meta-bucket", "no-meta-copy.txt");
+        copyNoMeta!.Metadata.Should().BeEmpty();
+
+        await backend.CopyObjectAsync("meta-bucket", "with-meta.txt", "meta-bucket", "with-meta-copy.txt");
+        var copyWithMeta = await backend.GetObjectMetadataAsync("meta-bucket", "with-meta-copy.txt");
+        copyWithMeta!.Metadata["x-amz-meta-custom"].Should().Be("value1");
+    }
+
+    private class NonSeekableStream : Stream
+    {
+        private readonly Stream _Inner;
+        public NonSeekableStream(Stream inner) => _Inner = inner;
+        public override bool CanRead => _Inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => _Inner.Flush();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => _Inner.Read(buffer, offset, count);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _Inner.ReadAsync(buffer, offset, count, cancellationToken);
+    }
+
+    #endregion
 }

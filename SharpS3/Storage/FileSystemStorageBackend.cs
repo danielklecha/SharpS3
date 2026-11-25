@@ -3,15 +3,18 @@ namespace SharpS3.Storage;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Serialization;
 using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Protocol;
+using SharpS3.Storage.FileSystem;
 using SharpS3.Streams;
 
 /// <summary>
@@ -30,7 +33,7 @@ public class FileSystemStorageBackend : IS3StorageBackend
         /// Gets or sets the MIME type of the stored file.
         /// </summary>
         [XmlElement(ElementName = "ContentType")]
-        public string ContentType { get; set; } = "binary/octet-stream";
+        public string ContentType { get; set; } = Constants.ContentTypeOctetStream;
 
         /// <summary>
         /// Gets or sets the entity tag (ETag) of the stored file.
@@ -191,6 +194,16 @@ public class FileSystemStorageBackend : IS3StorageBackend
     private readonly string _UploadsDirectory;
     private readonly ConcurrentDictionary<string, UploadState> _ActiveUploads = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ActiveWriteState> _ActiveWrites = new(StringComparer.Ordinal);
+    // Striped locks to serialize atomic commit operations (file renames and metadata updates)
+    // without contending on a single global lock. Set to 128 stripes to balance concurrency and resource usage.
+    private const int LockStripes = 128;
+    private readonly SemaphoreSlim[] _PathLocks = Enumerable.Range(0, LockStripes).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
+    private SemaphoreSlim GetPathLock(string path)
+    {
+        uint hash = (uint)StringComparer.OrdinalIgnoreCase.GetHashCode(path);
+        return _PathLocks[hash % LockStripes];
+    }
 
     /// <summary>
     /// Gets the dictionary of active writes currently in progress.
@@ -225,6 +238,39 @@ public class FileSystemStorageBackend : IS3StorageBackend
     /// Defaults to null, in which case <see cref="File.Delete(string)"/> is used.
     /// </summary>
     internal Action<string>? FileDeleter { get; set; }
+
+    internal static bool IsTransientFileLockException(Exception ex)
+    {
+        return ex is IOException || ex is UnauthorizedAccessException;
+    }
+
+    /// <summary>
+    /// Atomically replaces or moves the source temporary file to the destination path with retry logic
+    /// to handle transient Windows sharing violations.
+    /// </summary>
+    internal static void AtomicReplaceFile(string sourceTempPath, string destinationPath)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                if (File.Exists(destinationPath))
+                {
+                    File.Replace(sourceTempPath, destinationPath, null);
+                    return;
+                }
+                else
+                {
+                    File.Move(sourceTempPath, destinationPath);
+                    return;
+                }
+            }
+            catch (Exception ex) when (IsTransientFileLockException(ex) && attempt < 4)
+            {
+                Thread.Sleep(10 * (attempt + 1));
+            }
+        }
+    }
 
     private void DeleteFileIfExists(string filePath)
     {
@@ -288,130 +334,35 @@ public class FileSystemStorageBackend : IS3StorageBackend
         Directory.CreateDirectory(_UploadsDirectory);
     }
 
-    private static readonly HashSet<string> _WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-    };
-
-    private static readonly char[] _InvalidFileNameChars = Path.GetInvalidFileNameChars()
-        .Union(['\"', '<', '>', '|', ':', '*', '?', '\\', '/'])
-        .Union(Enumerable.Range(0, 32).Select(i => (char)i))
-        .Distinct()
-        .ToArray();
-
     /// <summary>
     /// Checks whether the specified file or bucket name matches a Windows-reserved device name.
     /// </summary>
-    internal static bool IsWindowsReservedName(string name)
-    {
-        string baseName = name;
-        int dotIndex = baseName.IndexOf('.');
-        if (dotIndex >= 0)
-            baseName = baseName.Substring(0, dotIndex);
-        return _WindowsReservedNames.Contains(baseName);
-    }
+    internal static bool IsWindowsReservedName(string name) =>
+        FileSystemPathResolver.IsWindowsReservedName(name);
 
     /// <summary>
     /// Validates the format and safety of a multipart upload identifier.
     /// </summary>
-    internal static void ValidateUploadId(string uploadId)
-    {
-        if (string.IsNullOrWhiteSpace(uploadId) ||
-            uploadId.Length > 128 ||
-            uploadId.IndexOfAny(_InvalidFileNameChars) >= 0 ||
-            uploadId.Contains('/') || uploadId.Contains('\\') ||
-            uploadId.Contains(".."))
-        {
-            throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
-        }
-    }
+    internal static void ValidateUploadId(string uploadId) =>
+        FileSystemPathResolver.ValidateUploadId(uploadId);
 
     /// <summary>
     /// Resolves the filesystem path to the staging directory for the specified upload ID.
     /// </summary>
-    internal string GetStagingDirectory(string uploadId)
-    {
-        ValidateUploadId(uploadId);
-        string stagingDir = Path.GetFullPath(Path.Combine(_UploadsDirectory, uploadId.Trim()));
-        string uploadsWithSep = _UploadsDirectory + Path.DirectorySeparatorChar;
-        if (!stagingDir.StartsWith(uploadsWithSep, StringComparison.OrdinalIgnoreCase) ||
-            stagingDir.Length <= uploadsWithSep.Length)
-        {
-            throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
-        }
-        return stagingDir;
-    }
+    internal string GetStagingDirectory(string uploadId) =>
+        FileSystemPathResolver.GetStagingDirectory(_UploadsDirectory, uploadId);
 
     /// <summary>
     /// Resolves and validates the filesystem path for the specified bucket name.
     /// </summary>
-    internal string GetBucketPath(string bucket)
-    {
-        if (string.IsNullOrWhiteSpace(bucket) ||
-            bucket.StartsWith(".") ||
-            bucket.EndsWith(".") ||
-            bucket.Contains('/') || bucket.Contains('\\') ||
-            bucket.IndexOfAny(_InvalidFileNameChars) >= 0 ||
-            IsWindowsReservedName(bucket))
-        {
-            throw new S3Exception(new Error(ErrorCode.InvalidBucketName));
-        }
-
-        return Path.Combine(_RootDirectory, bucket);
-    }
+    internal string GetBucketPath(string bucket) =>
+        FileSystemPathResolver.GetBucketPath(_RootDirectory, bucket);
 
     /// <summary>
     /// Resolves and validates the filesystem path for an object in the specified bucket.
     /// </summary>
-    internal string GetObjectPath(string bucket, string? key)
-    {
-        key ??= string.Empty;
-
-        if (key == "." || key == "..")
-            throw new S3Exception(new Error(ErrorCode.InvalidRequest));
-
-        string bPath = GetBucketPath(bucket);
-        if (!Directory.Exists(bPath)) throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
-
-        // Disallow direct access to internal metadata files
-        string trimmedKey = key.Trim('/', '\\');
-        if (trimmedKey.Equals(".s3bucket.xml", StringComparison.OrdinalIgnoreCase) ||
-            trimmedKey.EndsWith(".s3meta.xml", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new S3Exception(new Error(ErrorCode.AccessDenied, "Access to internal metadata files is prohibited."));
-        }
-
-        // Disallow NTFS Alternate Data Streams (colons)
-        if (key.IndexOf(':') >= 0)
-        {
-            throw new S3Exception(new Error(ErrorCode.InvalidRequest, "Colons are not permitted in object keys."));
-        }
-
-        string[] segments = key.Split('/', '\\');
-        foreach (var segment in segments)
-        {
-            if (!string.IsNullOrEmpty(segment) && IsWindowsReservedName(segment))
-            {
-                throw new S3Exception(new Error(ErrorCode.InvalidRequest, "The specified key contains a reserved device name."));
-            }
-        }
-
-        string normalizedKey = key.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-        string fullPath = Path.GetFullPath(Path.Combine(bPath, normalizedKey));
-
-        // Path traversal defense
-        string bPathWithSep = bPath + Path.DirectorySeparatorChar;
-
-        if (!fullPath.StartsWith(bPathWithSep, StringComparison.OrdinalIgnoreCase) &&
-            !fullPath.Equals(bPath, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new S3Exception(new Error(ErrorCode.InvalidRequest));
-        }
-
-        return fullPath;
-    }
+    internal string GetObjectPath(string bucket, string? key) =>
+        FileSystemPathResolver.GetObjectPath(_RootDirectory, bucket, key);
 
     private string GetMetaPath(string objectPath) => objectPath + ".s3meta.xml";
     private string GetBucketMetaPath(string bPath) => Path.Combine(bPath, ".s3bucket.xml");
@@ -436,58 +387,61 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <summary>
-    /// Serializes and writes bucket metadata to disk.
+    /// Serializes and writes bucket metadata to disk asynchronously.
     /// </summary>
-    internal void WriteBucketMeta(string bPath, BucketMetadata meta)
+    internal async Task WriteBucketMetaAsync(string bPath, BucketMetadata meta, CancellationToken cancellationToken = default)
     {
         string metaPath = GetBucketMetaPath(bPath);
+        string tempMetaPath = metaPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             string xml = SerializationHelper.SerializeXml(meta, false);
-            File.WriteAllText(metaPath, xml);
+            File.WriteAllText(tempMetaPath, xml);
+
+            var pathLock = GetPathLock(metaPath);
+            await pathLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                AtomicReplaceFile(tempMetaPath, metaPath);
+            }
+            finally
+            {
+                pathLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
+            // Best-effort metadata persistence: clean up temp file and do not crash operations on metadata write failure
+        }
+        finally
+        {
+            DeleteFileIfExists(tempMetaPath);
         }
     }
 
-    private static bool IsDirectoryKey(string? key) =>
-        key != null && (key.EndsWith("/") || key.EndsWith("\\"));
+    /// <summary>
+    /// Serializes and writes bucket metadata to disk.
+    /// </summary>
+    internal void WriteBucketMeta(string bPath, BucketMetadata meta) =>
+        WriteBucketMetaAsync(bPath, meta, CancellationToken.None).GetAwaiter().GetResult();
 
-    private static string GetTargetPath(string path, string? key) =>
-        path.TrimEnd(Path.DirectorySeparatorChar, '/', '\\');
+    private static bool IsDirectoryKey(string? key) => FileSystemPathResolver.IsDirectoryKey(key);
+
+    private static string GetTargetPath(string path, string? key) => FileSystemPathResolver.GetTargetPath(path, key);
 
     /// <summary>
     /// Checks whether the specified directory is empty, ignoring internal S3 metadata files.
     /// </summary>
-    internal static bool IsEmptyDirectory(string dirPath)
-    {
-        try
-        {
-            foreach (string entry in Directory.EnumerateFileSystemEntries(dirPath))
-            {
-                if (!entry.EndsWith(".s3meta.xml", StringComparison.OrdinalIgnoreCase) &&
-                    !Path.GetFileName(entry).Equals(".s3bucket.xml", StringComparison.OrdinalIgnoreCase))
-                    return false;
-            }
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    internal static bool IsEmptyDirectory(string dirPath) => FileSystemPathResolver.IsEmptyDirectory(dirPath);
 
     /// <summary>
     /// Determines whether the specified directory should be included in object listings.
     /// </summary>
-    internal bool IsIncludedDirectory(string dirPath)
-    {
-        if (Path.GetFileName(dirPath).StartsWith(".", StringComparison.Ordinal))
-            return false;
-
-        return IsEmptyDirectory(dirPath) || File.Exists(GetMetaPath(dirPath));
-    }
+    internal bool IsIncludedDirectory(string dirPath) => FileSystemPathResolver.IsIncludedDirectory(dirPath);
 
     private bool ObjectExists(string path, string key)
     {
@@ -609,11 +563,11 @@ public class FileSystemStorageBackend : IS3StorageBackend
         {
             Name = bucket,
             Prefix = prefix,
-            Delimiter = delimiter,
+            Delimiter = delimiter!,
             MaxKeys = max,
-            Marker = isV2 ? null : request.Marker,
-            ContinuationToken = isV2 ? request.ContinuationToken : null,
-            StartAfter = isV2 ? request.StartAfter : null
+            Marker = (isV2 ? null : request.Marker)!,
+            ContinuationToken = (isV2 ? request.ContinuationToken : null)!,
+            StartAfter = (isV2 ? request.StartAfter : null)!
         };
 
         var filesList = Directory.EnumerateFiles(bPath, "*", SearchOption.AllDirectories)
@@ -644,7 +598,7 @@ public class FileSystemStorageBackend : IS3StorageBackend
                 int i = key.IndexOf(delimiter, prefix.Length, StringComparison.Ordinal);
                 if (i >= 0)
                 {
-                    entry = key.Substring(0, i + delimiter.Length);
+                    entry = key.Substring(0, i + delimiter!.Length);
                     isPrefix = true;
                 }
             }
@@ -694,8 +648,8 @@ public class FileSystemStorageBackend : IS3StorageBackend
 
         if (r.IsTruncated)
         {
-            if (isV2) r.NextContinuationToken = last;
-            else r.NextMarker = last;
+            if (isV2) r.NextContinuationToken = last!;
+            else r.NextMarker = last!;
         }
 
         if (isV2) r.KeyCount = r.Contents.Count + r.CommonPrefixes.Count;
@@ -755,23 +709,21 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetBucketAclAsync(string bucket, AccessControlPolicy acl, CancellationToken cancellationToken = default)
+    public async Task SetBucketAclAsync(string bucket, AccessControlPolicy acl, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Acl = acl;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public Task DeleteBucketAclAsync(string bucket, CancellationToken cancellationToken = default)
+    public async Task DeleteBucketAclAsync(string bucket, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Acl = null;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -784,23 +736,21 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetBucketTagsAsync(string bucket, Tagging tags, CancellationToken cancellationToken = default)
+    public async Task SetBucketTagsAsync(string bucket, Tagging tags, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Tags = tags;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public Task DeleteBucketTagsAsync(string bucket, CancellationToken cancellationToken = default)
+    public async Task DeleteBucketTagsAsync(string bucket, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Tags = null;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -812,13 +762,12 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetBucketVersioningAsync(string bucket, VersioningConfiguration configuration, CancellationToken cancellationToken = default)
+    public async Task SetBucketVersioningAsync(string bucket, VersioningConfiguration configuration, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Versioning = configuration;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -831,23 +780,21 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetBucketWebsiteAsync(string bucket, WebsiteConfiguration configuration, CancellationToken cancellationToken = default)
+    public async Task SetBucketWebsiteAsync(string bucket, WebsiteConfiguration configuration, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Website = configuration;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public Task DeleteBucketWebsiteAsync(string bucket, CancellationToken cancellationToken = default)
+    public async Task DeleteBucketWebsiteAsync(string bucket, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Website = null;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -859,13 +806,12 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetBucketLoggingAsync(string bucket, BucketLoggingStatus logging, CancellationToken cancellationToken = default)
+    public async Task SetBucketLoggingAsync(string bucket, BucketLoggingStatus logging, CancellationToken cancellationToken = default)
     {
         string bPath = EnsureBucketExists(bucket);
         var meta = ReadBucketMeta(bPath);
         meta.Logging = logging;
-        WriteBucketMeta(bPath, meta);
-        return Task.CompletedTask;
+        await WriteBucketMetaAsync(bPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     #endregion
@@ -906,7 +852,7 @@ public class FileSystemStorageBackend : IS3StorageBackend
 
         var fileMd = new ObjectMetadata(key, fileMeta?.LastModified ?? fi.LastWriteTimeUtc, fileMeta?.ETag ?? "\"\"", fi.Length, DefaultOwner)
         {
-            ContentType = fileMeta?.ContentType ?? "binary/octet-stream"
+            ContentType = fileMeta?.ContentType ?? Constants.ContentTypeOctetStream
         };
         if (fileMeta?.UserMetadata != null)
         {
@@ -953,7 +899,7 @@ public class FileSystemStorageBackend : IS3StorageBackend
         long total = fi.Length;
         var meta = ReadMeta(path);
 
-        var fileStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 81920, useAsync: true);
+        var fileStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true);
 
         if (rangeStart != null || rangeEnd != null)
         {
@@ -973,7 +919,7 @@ public class FileSystemStorageBackend : IS3StorageBackend
             {
                 Stream = subStream,
                 ContentLength = length,
-                ContentType = meta?.ContentType ?? "binary/octet-stream",
+                ContentType = meta?.ContentType ?? Constants.ContentTypeOctetStream,
                 ETag = meta?.ETag,
                 LastModified = meta?.LastModified ?? fi.LastWriteTimeUtc,
                 TotalSize = total,
@@ -991,7 +937,7 @@ public class FileSystemStorageBackend : IS3StorageBackend
             {
                 Stream = fileStream,
                 ContentLength = total,
-                ContentType = meta?.ContentType ?? "binary/octet-stream",
+                ContentType = meta?.ContentType ?? Constants.ContentTypeOctetStream,
                 ETag = meta?.ETag,
                 LastModified = meta?.LastModified ?? fi.LastWriteTimeUtc,
                 TotalSize = total
@@ -1028,6 +974,14 @@ public class FileSystemStorageBackend : IS3StorageBackend
                             break;
                         await cryptoStream.WriteAsync(buffer, 0, n, cancellationToken).ConfigureAwait(false);
                         remaining -= n;
+                    }
+
+                    if (remaining == 0)
+                    {
+                        // Trigger EOF check on wrapping verifying streams (e.g., Sha256PayloadVerifyingStream, Md5PayloadVerifyingStream)
+                        // so that payload verification occurs before backend commit.
+                        byte[] oneByte = new byte[1];
+                        await data.ReadAsync(oneByte, 0, 1, cancellationToken).ConfigureAwait(false);
                     }
                 }
                 else
@@ -1075,6 +1029,9 @@ public class FileSystemStorageBackend : IS3StorageBackend
         Dictionary<string, string>? metadata = null,
         CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(key) || key.Trim('/', '\\').Length == 0)
+            throw new S3Exception(new Error(ErrorCode.InvalidRequest));
+
         string path = GetObjectPath(bucket, key);
 
         if (IsDirectoryKey(key))
@@ -1090,36 +1047,51 @@ public class FileSystemStorageBackend : IS3StorageBackend
             string dirEtag = "\"d41d8cd98f00b204e9800998ecf8427e\"";
             var dirMeta = new FileMetadata
             {
-                ContentType = string.IsNullOrEmpty(contentType) ? "application/x-directory" : contentType,
+                ContentType = string.IsNullOrEmpty(contentType) ? "application/x-directory" : contentType!,
                 ETag = dirEtag,
                 LastModified = DateTime.UtcNow,
                 UserMetadata = metadata ?? new Dictionary<string, string>()
             };
 
-            WriteMeta(dirPath, dirMeta);
+            await WriteMetaAsync(dirPath, dirMeta, cancellationToken).ConfigureAwait(false);
             return dirEtag;
         }
 
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        string etag = await WriteStreamToFileWithEtagAsync(path, data, contentLength, cancellationToken).ConfigureAwait(false);
+        string tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        string etag = await WriteStreamToFileWithEtagAsync(tempPath, data, contentLength, cancellationToken).ConfigureAwait(false);
+
+        var pathLock = GetPathLock(path);
+        await pathLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            AtomicReplaceFile(tempPath, path);
+        }
+        finally
+        {
+            pathLock.Release();
+        }
 
         var meta = new FileMetadata
         {
-            ContentType = string.IsNullOrEmpty(contentType) ? "binary/octet-stream" : contentType,
+            ContentType = string.IsNullOrEmpty(contentType) ? Constants.ContentTypeOctetStream : contentType!,
             ETag = etag,
             LastModified = DateTime.UtcNow,
             UserMetadata = metadata ?? new Dictionary<string, string>()
         };
 
-        WriteMeta(path, meta);
+        await WriteMetaAsync(path, meta, cancellationToken).ConfigureAwait(false);
         return etag;
     }
 
     /// <inheritdoc />
     public Task DeleteObjectAsync(string bucket, string key, string? versionId = null, CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(key) || key.Trim('/', '\\').Length == 0)
+            throw new S3Exception(new Error(ErrorCode.NoSuchKey));
+
         string path = GetObjectPath(bucket, key);
         if (IsDirectoryKey(key))
         {
@@ -1157,34 +1129,8 @@ public class FileSystemStorageBackend : IS3StorageBackend
     /// <summary>
     /// Recursively deletes empty parent directories up to the bucket root after object deletion.
     /// </summary>
-    internal void PruneEmptyParentDirectories(string bucket, string path, string key)
-    {
-        string bPath = GetBucketPath(bucket);
-        string? current = Path.GetDirectoryName(GetTargetPath(path, key));
-        while (current != null && current.Length > bPath.Length && Directory.Exists(current))
-        {
-            if (!Directory.EnumerateFileSystemEntries(current).Any())
-            {
-                try
-                {
-                    DeleteEmptyDirectory(current);
-                }
-                catch (Exception)
-                {
-                    if (Directory.Exists(current))
-                    {
-                        break;
-                    }
-                }
-
-                current = Path.GetDirectoryName(current);
-            }
-            else
-            {
-                break;
-            }
-        }
-    }
+    internal void PruneEmptyParentDirectories(string bucket, string path, string key) =>
+        FileSystemPathResolver.PruneEmptyParentDirectories(_RootDirectory, bucket, path, key, DirectoryDeleter != null ? DirectoryDeleter : DeleteEmptyDirectory);
 
     /// <inheritdoc />
     public async Task<DeleteResult> DeleteMultipleObjectsAsync(string bucket, DeleteMultiple request, CancellationToken cancellationToken = default)
@@ -1203,7 +1149,7 @@ public class FileSystemStorageBackend : IS3StorageBackend
                     }
                     catch (Exception ex)
                     {
-                        var err = new Error(ex is S3Exception s3ex ? s3ex.Error.Code : ErrorCode.InternalError, ex.Message)
+                        var err = new Error(ex is S3Exception s3ex && s3ex.Error != null ? s3ex.Error.Code : ErrorCode.InternalError, ex.Message)
                         {
                             Key = item.Key,
                             VersionId = item.VersionId
@@ -1219,7 +1165,14 @@ public class FileSystemStorageBackend : IS3StorageBackend
 
     /// <inheritdoc />
     public Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, CancellationToken cancellationToken = default)
+        => CopyObjectAsync(srcBucket, srcKey, destBucket, destKey, null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, Dictionary<string, string>? metadata, CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(destKey) || destKey.Trim('/', '\\').Length == 0)
+            throw new S3Exception(new Error(ErrorCode.InvalidRequest));
+
         string srcPath = GetObjectPath(srcBucket, srcKey);
         if (!ObjectExists(srcPath, srcKey)) throw new S3Exception(new Error(ErrorCode.NoSuchKey));
 
@@ -1230,14 +1183,22 @@ public class FileSystemStorageBackend : IS3StorageBackend
             Directory.CreateDirectory(destDirPath);
             string srcTargetPath = GetTargetPath(srcPath, srcKey);
             var srcDirMeta = ReadMeta(srcTargetPath);
+            var destDirUserMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var srcDirUserMeta = metadata ?? srcDirMeta?.UserMetadata;
+            if (srcDirUserMeta != null)
+            {
+                foreach (var kvp in srcDirUserMeta) destDirUserMeta[kvp.Key] = kvp.Value;
+            }
+
             var destDirMeta = new FileMetadata
             {
                 ContentType = srcDirMeta?.ContentType ?? "application/x-directory",
                 ETag = srcDirMeta?.ETag ?? "\"d41d8cd98f00b204e9800998ecf8427e\"",
-                LastModified = DateTime.UtcNow
+                LastModified = DateTime.UtcNow,
+                UserMetadata = destDirUserMeta
             };
-            WriteMeta(destDirPath, destDirMeta);
-            return Task.FromResult(new CopyObjectResult(destDirMeta.ETag, destDirMeta.LastModified));
+            await WriteMetaAsync(destDirPath, destDirMeta, cancellationToken).ConfigureAwait(false);
+            return new CopyObjectResult(destDirMeta.ETag, destDirMeta.LastModified);
         }
 
         string? destDir = Path.GetDirectoryName(destPath);
@@ -1249,16 +1210,24 @@ public class FileSystemStorageBackend : IS3StorageBackend
         }
 
         var srcMeta = ReadMeta(srcPath);
+        var destUserMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var srcUserMeta = metadata ?? srcMeta?.UserMetadata;
+        if (srcUserMeta != null)
+        {
+            foreach (var kvp in srcUserMeta) destUserMeta[kvp.Key] = kvp.Value;
+        }
+
         var destMeta = new FileMetadata
         {
-            ContentType = srcMeta?.ContentType ?? "binary/octet-stream",
+            ContentType = srcMeta?.ContentType ?? Constants.ContentTypeOctetStream,
             ETag = srcMeta?.ETag ?? "\"\"",
-            LastModified = DateTime.UtcNow
+            LastModified = DateTime.UtcNow,
+            UserMetadata = destUserMeta
         };
-        WriteMeta(destPath, destMeta);
+        await WriteMetaAsync(destPath, destMeta, cancellationToken).ConfigureAwait(false);
 
         var result = new CopyObjectResult(destMeta.ETag, destMeta.LastModified);
-        return Task.FromResult(result);
+        return result;
     }
 
     #endregion
@@ -1393,51 +1362,73 @@ public class FileSystemStorageBackend : IS3StorageBackend
         else
         {
             partFiles = Directory.GetFiles(stagingDir, "*.part")
-                .Where(f => int.TryParse(Path.GetFileNameWithoutExtension(f), out _))
-                .OrderBy(f => int.Parse(Path.GetFileNameWithoutExtension(f)))
+                .Select(f => (File: f, Valid: int.TryParse(Path.GetFileNameWithoutExtension(f), NumberStyles.Integer, CultureInfo.InvariantCulture, out int num), PartNumber: num))
+                .Where(p => p.Valid)
+                .OrderBy(p => p.PartNumber)
+                .Select(p => p.File)
                 .ToList();
         }
 
         var partDigests = new List<byte[]>(partFiles.Count);
-        using (var destFs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 81920, useAsync: true))
+        string tempDestPath = destPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
         {
-            byte[] buffer = new byte[81920];
-            foreach (var pf in partFiles)
+            using (var destFs = new FileStream(tempDestPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 81920, useAsync: true))
             {
-                string etagPath = pf + ".etag";
-                string recordedEtag = File.Exists(etagPath) ? File.ReadAllText(etagPath).Trim() : string.Empty;
-                byte[] partDigest = ETagHelper.HexToBytes(recordedEtag);
-
-                using var partFs = new FileStream(pf, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 81920, useAsync: true);
-                using var partMd5 = partDigest.Length == 16 ? null : MD5.Create();
-
-                while (true)
+                byte[] buffer = new byte[81920];
+                foreach (var pf in partFiles)
                 {
-                    int n = await partFs.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false);
-                    if (n <= 0) break;
-                    await destFs.WriteAsync(buffer, 0, n, cancellationToken).ConfigureAwait(false);
-                    partMd5?.TransformBlock(buffer, 0, n, null, 0);
-                }
+                    string etagPath = pf + ".etag";
+                    string recordedEtag = File.Exists(etagPath) ? File.ReadAllText(etagPath).Trim() : string.Empty;
+                    byte[] partDigest = ETagHelper.HexToBytes(recordedEtag);
 
-                if (partDigest.Length != 16 && partMd5 != null)
-                {
-                    partMd5.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-                    partDigest = partMd5.Hash!;
-                }
+                    using var partFs = new FileStream(pf, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 81920, useAsync: true);
+                    using var partMd5 = partDigest.Length == 16 ? null : MD5.Create();
 
-                partDigests.Add(partDigest);
+                    while (true)
+                    {
+                        int n = await partFs.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        await destFs.WriteAsync(buffer, 0, n, cancellationToken).ConfigureAwait(false);
+                        partMd5?.TransformBlock(buffer, 0, n, null, 0);
+                    }
+
+                    if (partDigest.Length != 16 && partMd5 != null)
+                    {
+                        partMd5.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                        partDigest = partMd5.Hash!;
+                    }
+
+                    partDigests.Add(partDigest);
+                }
             }
+
+            var pathLock = GetPathLock(destPath);
+            await pathLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                AtomicReplaceFile(tempDestPath, destPath);
+            }
+            finally
+            {
+                pathLock.Release();
+            }
+        }
+        catch
+        {
+            DeleteFileIfExists(tempDestPath);
+            throw;
         }
 
         string etag = ETagHelper.ComputeMultipartETag(partDigests);
 
         var meta = new FileMetadata
         {
-            ContentType = "binary/octet-stream",
+            ContentType = Constants.ContentTypeOctetStream,
             ETag = etag,
             LastModified = DateTime.UtcNow
         };
-        WriteMeta(destPath, meta);
+        await WriteMetaAsync(destPath, meta, cancellationToken).ConfigureAwait(false);
 
         DeleteStagingDirectory(stagingDir);
         _ActiveUploads.TryRemove(uploadId, out _);
@@ -1482,21 +1473,21 @@ public class FileSystemStorageBackend : IS3StorageBackend
             throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
         }
 
-        var partFiles = Directory.GetFiles(stagingDir, "*.part")
-            .Where(f => int.TryParse(Path.GetFileNameWithoutExtension(f), out _))
-            .OrderBy(f => int.Parse(Path.GetFileNameWithoutExtension(f)))
+        var partEntries = Directory.GetFiles(stagingDir, "*.part")
+            .Select(f => (File: f, Valid: int.TryParse(Path.GetFileNameWithoutExtension(f), NumberStyles.Integer, CultureInfo.InvariantCulture, out int num), PartNumber: num))
+            .Where(p => p.Valid)
+            .OrderBy(p => p.PartNumber)
             .ToList();
 
         var partsList = new List<Part>();
-        foreach (var pf in partFiles)
+        foreach (var p in partEntries)
         {
-            int num = int.Parse(Path.GetFileNameWithoutExtension(pf));
-            var fi = new FileInfo(pf);
-            string etagPath = pf + ".etag";
+            var fi = new FileInfo(p.File);
+            string etagPath = p.File + ".etag";
             string etag = File.Exists(etagPath) ? File.ReadAllText(etagPath).Trim() : "\"\"";
             partsList.Add(new Part
             {
-                PartNumber = num,
+                PartNumber = p.PartNumber,
                 ETag = etag,
                 Size = (int)fi.Length,
                 LastModified = fi.LastWriteTimeUtc
@@ -1529,26 +1520,24 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetObjectTagsAsync(string bucket, string key, Tagging tags, CancellationToken cancellationToken = default)
+    public async Task SetObjectTagsAsync(string bucket, string key, Tagging tags, CancellationToken cancellationToken = default)
     {
         var (_, targetPath) = EnsureObjectExists(bucket, key);
         var meta = ReadMeta(targetPath) ?? new FileMetadata();
         meta.Tags = tags;
-        WriteMeta(targetPath, meta);
-        return Task.CompletedTask;
+        await WriteMetaAsync(targetPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public Task DeleteObjectTagsAsync(string bucket, string key, CancellationToken cancellationToken = default)
+    public async Task DeleteObjectTagsAsync(string bucket, string key, CancellationToken cancellationToken = default)
     {
         var (_, targetPath) = EnsureObjectExists(bucket, key);
         var meta = ReadMeta(targetPath);
         if (meta != null)
         {
             meta.Tags = null;
-            WriteMeta(targetPath, meta);
+            await WriteMetaAsync(targetPath, meta, cancellationToken).ConfigureAwait(false);
         }
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -1560,13 +1549,12 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetLegalHoldAsync(string bucket, string key, LegalHold legalHold, CancellationToken cancellationToken = default)
+    public async Task SetLegalHoldAsync(string bucket, string key, LegalHold legalHold, CancellationToken cancellationToken = default)
     {
         var (_, targetPath) = EnsureObjectExists(bucket, key);
         var meta = ReadMeta(targetPath) ?? new FileMetadata();
         meta.LegalHold = legalHold;
-        WriteMeta(targetPath, meta);
-        return Task.CompletedTask;
+        await WriteMetaAsync(targetPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -1578,13 +1566,12 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetRetentionAsync(string bucket, string key, Retention retention, CancellationToken cancellationToken = default)
+    public async Task SetRetentionAsync(string bucket, string key, Retention retention, CancellationToken cancellationToken = default)
     {
         var (_, targetPath) = EnsureObjectExists(bucket, key);
         var meta = ReadMeta(targetPath) ?? new FileMetadata();
         meta.Retention = retention;
-        WriteMeta(targetPath, meta);
-        return Task.CompletedTask;
+        await WriteMetaAsync(targetPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -1596,26 +1583,24 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <inheritdoc />
-    public Task SetObjectAclAsync(string bucket, string key, AccessControlPolicy acl, CancellationToken cancellationToken = default)
+    public async Task SetObjectAclAsync(string bucket, string key, AccessControlPolicy acl, CancellationToken cancellationToken = default)
     {
         var (_, targetPath) = EnsureObjectExists(bucket, key);
         var meta = ReadMeta(targetPath) ?? new FileMetadata();
         meta.Acl = acl;
-        WriteMeta(targetPath, meta);
-        return Task.CompletedTask;
+        await WriteMetaAsync(targetPath, meta, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public Task DeleteObjectAclAsync(string bucket, string key, CancellationToken cancellationToken = default)
+    public async Task DeleteObjectAclAsync(string bucket, string key, CancellationToken cancellationToken = default)
     {
         var (_, targetPath) = EnsureObjectExists(bucket, key);
         var meta = ReadMeta(targetPath);
         if (meta != null)
         {
             meta.Acl = null;
-            WriteMeta(targetPath, meta);
+            await WriteMetaAsync(targetPath, meta, cancellationToken).ConfigureAwait(false);
         }
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -1624,15 +1609,30 @@ public class FileSystemStorageBackend : IS3StorageBackend
         string srcPath = GetObjectPath(srcBucket, srcKey);
         if (!File.Exists(srcPath)) throw new S3Exception(new Error(ErrorCode.NoSuchKey));
 
+        string destBucketPath = GetBucketPath(destBucket);
+        if (!Directory.Exists(destBucketPath)) throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+
         var fi = new FileInfo(srcPath);
         long srcLength = fi.Length;
-        long start = rangeStart ?? 0;
-        long end = rangeEnd ?? (srcLength - 1);
-        if (start < 0 || start > end || start >= srcLength)
-            throw new S3Exception(new Error(ErrorCode.InvalidRange));
-        if (end >= srcLength) end = srcLength - 1;
+        long start;
+        long end;
+        if (srcLength == 0)
+        {
+            if (rangeStart.HasValue && rangeStart.Value != 0)
+                throw new S3Exception(new Error(ErrorCode.InvalidRange));
+            start = 0;
+            end = 0;
+        }
+        else
+        {
+            start = rangeStart ?? 0;
+            end = rangeEnd ?? (srcLength - 1);
+            if (start < 0 || start > end || start >= srcLength)
+                throw new S3Exception(new Error(ErrorCode.InvalidRange));
+            if (end >= srcLength) end = srcLength - 1;
+        }
 
-        long length = end - start + 1;
+        long length = (srcLength == 0) ? 0 : (end - start + 1);
         using var fs = File.OpenRead(srcPath);
         using var subStream = new SubStream(fs, start, length);
 
@@ -1669,18 +1669,45 @@ public class FileSystemStorageBackend : IS3StorageBackend
     }
 
     /// <summary>
-    /// Serializes and writes object file metadata to disk.
+    /// Serializes and writes object file metadata to disk asynchronously.
     /// </summary>
-    internal void WriteMeta(string objectPath, FileMetadata meta)
+    internal async Task WriteMetaAsync(string objectPath, FileMetadata meta, CancellationToken cancellationToken = default)
     {
         string metaPath = GetMetaPath(objectPath);
+        string tempMetaPath = metaPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             string xml = SerializationHelper.SerializeXml(meta, false);
-            File.WriteAllText(metaPath, xml);
+            File.WriteAllText(tempMetaPath, xml);
+
+            var pathLock = GetPathLock(metaPath);
+            await pathLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                AtomicReplaceFile(tempMetaPath, metaPath);
+            }
+            finally
+            {
+                pathLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
+            // Best-effort metadata persistence: clean up temp file and do not crash operations on metadata write failure
+        }
+        finally
+        {
+            DeleteFileIfExists(tempMetaPath);
         }
     }
+
+    /// <summary>
+    /// Serializes and writes object file metadata to disk.
+    /// </summary>
+    internal void WriteMeta(string objectPath, FileMetadata meta) =>
+        WriteMetaAsync(objectPath, meta, CancellationToken.None).GetAwaiter().GetResult();
 }

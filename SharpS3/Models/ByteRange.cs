@@ -20,6 +20,11 @@ public readonly struct ByteRange
     /// </summary>
     public long? SuffixLength { get; }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ByteRange"/> class with explicit start and end byte offsets.
+    /// </summary>
+    /// <param name="start">Inclusive start byte position.</param>
+    /// <param name="end">Inclusive end byte position.</param>
     public ByteRange(long start, long end)
     {
         Start = start;

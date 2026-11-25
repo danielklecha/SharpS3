@@ -82,6 +82,31 @@ public class SubStreamTests
         read.Should().Be(0);
     }
 
+#if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
+    [TestMethod]
+    public void SubStream_SpanRead_ReadsCorrectSlice()
+    {
+        byte[] data = new byte[] { 10, 20, 30, 40, 50, 60, 70 };
+        using var mem = new MemoryStream(data);
+        using var sub = new SubStream(mem, offset: 1, length: 3); // slice: [20, 30, 40]
+
+        Span<byte> buf = stackalloc byte[2];
+        int read = sub.Read(buf);
+        read.Should().Be(2);
+        buf[0].Should().Be(20);
+        buf[1].Should().Be(30);
+
+        Span<byte> remaining = stackalloc byte[5];
+        read = sub.Read(remaining);
+        read.Should().Be(1);
+        remaining[0].Should().Be(40);
+
+        // Read at end of stream returns 0
+        read = sub.Read(remaining);
+        read.Should().Be(0);
+    }
+#endif
+
     [TestMethod]
     public async Task SubStream_AsyncRead_ReadsCorrectSlice()
     {

@@ -309,4 +309,83 @@ public class CallbackStorageBackendTests
         abortMultipartUploadCalled.Should().BeTrue();
         listPartsCalled.Should().BeTrue();
     }
+
+    [TestMethod]
+    public async Task CallbackStorageBackend_CopyObjectWithMetadata_WhenSet_InvokesDelegate()
+    {
+        var backend = new CallbackStorageBackend();
+        bool copyObjectWithMetadataCalled = false;
+        backend.CopyObjectWithMetadata = (sb, sk, db, dk, meta, ct) =>
+        {
+            copyObjectWithMetadataCalled = true;
+            meta.Should().NotBeNull();
+            meta!["custom"].Should().Be("val");
+            return Task.FromResult(new CopyObjectResult("\"copied-etag\"", DateTime.UtcNow));
+        };
+
+        var res = await backend.CopyObjectAsync("b1", "k1", "b2", "k2", new Dictionary<string, string> { ["custom"] = "val" });
+        copyObjectWithMetadataCalled.Should().BeTrue();
+        res.ETag.Should().Be("\"copied-etag\"");
+    }
+
+    [TestMethod]
+    public async Task CallbackStorageBackend_PutObjectAsync_DrainsStreamWhenCallbackNull()
+    {
+        var backend = new CallbackStorageBackend();
+        bool readReachedEof = false;
+
+        byte[] payload = new byte[1024];
+        new Random(42).NextBytes(payload);
+
+        using var ms = new MemoryStream(payload);
+        var trackingStream = new ReadTrackingStream(ms, () => readReachedEof = true);
+
+        string etag = await backend.PutObjectAsync("my-bucket", "key.bin", trackingStream, payload.Length, "application/octet-stream");
+        etag.Should().NotBeNullOrEmpty();
+        readReachedEof.Should().BeTrue();
+    }
+
+    [TestMethod]
+    public async Task CallbackStorageBackend_PutObjectAsync_HandlesNullStream()
+    {
+        var backend = new CallbackStorageBackend();
+        string etag = await backend.PutObjectAsync("my-bucket", "key.bin", null!, 0, "application/octet-stream");
+        etag.Should().NotBeNullOrEmpty();
+    }
+
+    private sealed class ReadTrackingStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly Action _onEof;
+
+        public ReadTrackingStream(Stream inner, Action onEof)
+        {
+            _inner = inner;
+            _onEof = onEof;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => _inner.CanWrite;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => _inner.Position = value; }
+        public override void Flush() => _inner.Flush();
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+        public override void SetLength(long value) => _inner.SetLength(value);
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = _inner.Read(buffer, offset, count);
+            if (n <= 0) _onEof();
+            return n;
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, System.Threading.CancellationToken cancellationToken)
+        {
+            int n = await _inner.ReadAsync(buffer, offset, count, cancellationToken);
+            if (n <= 0) _onEof();
+            return n;
+        }
+    }
 }

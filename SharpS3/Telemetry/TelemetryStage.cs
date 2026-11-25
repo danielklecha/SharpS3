@@ -1,5 +1,3 @@
-#pragma warning disable CS8600, CS8601, CS8602, CS8603, CS8604, CS8620
-
 namespace SharpS3
 {
     using System;
@@ -35,7 +33,7 @@ namespace SharpS3
             _Callback = callback;
             _StartTimestamp = Stopwatch.GetTimestamp();
 
-            ActivitySource source = request.Telemetry.Source;
+            ActivitySource? source = request.Telemetry.Source;
             if (source != null && request.Activity != null)
             {
                 // Parent implicitly on Activity.Current so Stop restores it; fall back to the request span if the flow lost it.
@@ -120,7 +118,7 @@ namespace SharpS3
 
                 telemetry.RecordStage(_Stage, failed ? S3ServerTelemetryNames.OutcomeError : S3ServerTelemetryNames.OutcomeSuccess, seconds);
 
-                string errorType = failed ? S3ServerTelemetry.ErrorTypeOf(_Exception) : null;
+                string? errorType = failed ? S3ServerTelemetry.ErrorTypeOf(_Exception!) : null;
                 bool serverFault = failed && (!(_Exception is S3Exception s3e) || s3e.HttpStatusCode >= 500);
 
                 if (_Callback != null)
@@ -149,6 +147,7 @@ namespace SharpS3
             catch (Exception)
             {
             }
+            GC.SuppressFinalize(this);
         }
 
         #endregion

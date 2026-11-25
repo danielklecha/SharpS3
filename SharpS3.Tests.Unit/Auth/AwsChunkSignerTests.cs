@@ -1,7 +1,5 @@
 namespace SharpS3.Tests.Unit;
 
-#pragma warning disable CS8625
-
 using System;
 using System.Collections.Generic;
 using System.Security.Cryptography;
@@ -26,7 +24,7 @@ public class AwsChunkSignerTests
     [TestMethod]
     public void Constructor_NullOrEmptyTimestamp_ThrowsArgumentNullException()
     {
-        Action actNull = () => new AwsChunkSigner(null, "us-east-1", "s3", ValidSigningKey, SeedSignature);
+        Action actNull = () => new AwsChunkSigner(null!, "us-east-1", "s3", ValidSigningKey, SeedSignature);
         actNull.Should().Throw<ArgumentNullException>().WithParameterName("timestamp");
 
         Action actEmpty = () => new AwsChunkSigner(string.Empty, "us-east-1", "s3", ValidSigningKey, SeedSignature);
@@ -36,7 +34,7 @@ public class AwsChunkSignerTests
     [TestMethod]
     public void Constructor_NullOrEmptyRegion_ThrowsArgumentNullException()
     {
-        Action actNull = () => new AwsChunkSigner("20261119T143803Z", null, "s3", ValidSigningKey, SeedSignature);
+        Action actNull = () => new AwsChunkSigner("20261119T143803Z", null!, "s3", ValidSigningKey, SeedSignature);
         actNull.Should().Throw<ArgumentNullException>().WithParameterName("region");
 
         Action actEmpty = () => new AwsChunkSigner("20261119T143803Z", string.Empty, "s3", ValidSigningKey, SeedSignature);
@@ -46,7 +44,7 @@ public class AwsChunkSignerTests
     [TestMethod]
     public void Constructor_NullOrEmptyService_ThrowsArgumentNullException()
     {
-        Action actNull = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", null, ValidSigningKey, SeedSignature);
+        Action actNull = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", null!, ValidSigningKey, SeedSignature);
         actNull.Should().Throw<ArgumentNullException>().WithParameterName("service");
 
         Action actEmpty = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", string.Empty, ValidSigningKey, SeedSignature);
@@ -56,14 +54,14 @@ public class AwsChunkSignerTests
     [TestMethod]
     public void Constructor_NullSigningKey_ThrowsArgumentNullException()
     {
-        Action act = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", null, SeedSignature);
+        Action act = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", null!, SeedSignature);
         act.Should().Throw<ArgumentNullException>().WithParameterName("signingKey");
     }
 
     [TestMethod]
     public void Constructor_NullOrEmptySeedSignature_ThrowsArgumentNullException()
     {
-        Action actNull = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", ValidSigningKey, null);
+        Action actNull = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", ValidSigningKey, null!);
         actNull.Should().Throw<ArgumentNullException>().WithParameterName("seedSignature");
 
         Action actEmpty = () => new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", ValidSigningKey, string.Empty);
@@ -133,7 +131,7 @@ public class AwsChunkSignerTests
         using var signer = new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", ValidSigningKey, SeedSignature);
         byte[] chunkData = Encoding.UTF8.GetBytes("test payload");
 
-        signer.ValidateChunk(chunkData, null).Should().BeFalse();
+        signer.ValidateChunk(chunkData, null!).Should().BeFalse();
         signer.CurrentSignature.Should().Be(SeedSignature);
 
         signer.ValidateChunk(chunkData, string.Empty).Should().BeFalse();
@@ -170,7 +168,7 @@ public class AwsChunkSignerTests
     public void ComputeTrailerSignature_NullHeaders_ThrowsArgumentNullException()
     {
         using var signer = new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", ValidSigningKey, SeedSignature);
-        Action act = () => signer.ComputeTrailerSignature(null);
+        Action act = () => signer.ComputeTrailerSignature(null!);
         act.Should().Throw<ArgumentNullException>().WithParameterName("trailerHeaders");
     }
 
@@ -215,7 +213,7 @@ public class AwsChunkSignerTests
         using var signer = new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", ValidSigningKey, SeedSignature);
         var trailers = new SortedDictionary<string, string> { ["x-amz-checksum-sha256"] = "abc" };
 
-        signer.ValidateTrailer(trailers, null).Should().BeFalse();
+        signer.ValidateTrailer(trailers, null!).Should().BeFalse();
         signer.CurrentSignature.Should().Be(SeedSignature);
 
         signer.ValidateTrailer(trailers, string.Empty).Should().BeFalse();
@@ -226,7 +224,7 @@ public class AwsChunkSignerTests
     public void ValidateTrailer_NullHeaders_ReturnsFalseWithoutAdvancingSignature()
     {
         using var signer = new AwsChunkSigner("20261119T143803Z", "us-east-1", "s3", ValidSigningKey, SeedSignature);
-        signer.ValidateTrailer(null, "some-sig").Should().BeFalse();
+        signer.ValidateTrailer(null!, "some-sig").Should().BeFalse();
         signer.CurrentSignature.Should().Be(SeedSignature);
     }
 

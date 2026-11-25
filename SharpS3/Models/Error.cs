@@ -522,10 +522,10 @@ namespace SharpS3.Models
         public Error(ErrorCode error, string? key = null, string? versionId = null, string? requestId = null, string? resource = null)
         {
             Code = error;
-            Key = key;
-            VersionId = versionId;
-            RequestId = requestId;
-            Resource = resource;
+            Key = key!;
+            VersionId = versionId!;
+            RequestId = requestId!;
+            Resource = resource!;
         }
 
         #endregion

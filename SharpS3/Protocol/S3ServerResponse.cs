@@ -39,5 +39,6 @@ public class S3ServerResponse : IS3Response, IDisposable
         {
             BodyStream.Dispose();
         }
+        GC.SuppressFinalize(this);
     }
 }

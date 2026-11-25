@@ -16,6 +16,12 @@ public class SubStream : Stream
     private readonly long _Length;
     private long _Position;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SubStream"/> class wrapping a byte range of the specified base stream.
+    /// </summary>
+    /// <param name="baseStream">The seekable base stream.</param>
+    /// <param name="offset">Starting byte offset within the base stream.</param>
+    /// <param name="length">Length of the sub-stream in bytes.</param>
     public SubStream(Stream baseStream, long offset, long length)
     {
         _BaseStream = baseStream ?? throw new ArgumentNullException(nameof(baseStream));
@@ -113,6 +119,32 @@ public class SubStream : Stream
         _Position += read;
         return read;
     }
+
+#if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
+    /// <inheritdoc />
+    public override int Read(Span<byte> buffer)
+    {
+        if (_Position >= _Length) return 0;
+
+        int toRead = (int)Math.Min(buffer.Length, _Length - _Position);
+        _BaseStream.Seek(_Offset + _Position, SeekOrigin.Begin);
+        int read = _BaseStream.Read(buffer.Slice(0, toRead));
+        _Position += read;
+        return read;
+    }
+
+    /// <inheritdoc />
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_Position >= _Length) return 0;
+
+        int toRead = (int)Math.Min(buffer.Length, _Length - _Position);
+        _BaseStream.Seek(_Offset + _Position, SeekOrigin.Begin);
+        int read = await _BaseStream.ReadAsync(buffer.Slice(0, toRead), cancellationToken).ConfigureAwait(false);
+        _Position += read;
+        return read;
+    }
+#endif
 
     /// <inheritdoc />
     protected override void Dispose(bool disposing)

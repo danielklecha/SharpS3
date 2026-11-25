@@ -2,6 +2,7 @@ namespace SharpS3.Auth;
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -179,6 +180,8 @@ public static class AwsSignatureV2
     /// <summary>
     /// Validates the AWS Signature Version 2 on an incoming S3 request against the provided secret key.
     /// </summary>
+    /// <param name="request">Incoming S3 request.</param>
+    /// <param name="secretKey">Secret access key.</param>
     public static void Validate(S3Request request, string secretKey)
     {
         if (string.IsNullOrEmpty(request.Signature))

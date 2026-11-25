@@ -90,39 +90,44 @@ public class XmlSerializerSourceGenerator : IIncrementalGenerator
                 }
             }
 
-            foreach (var member in current.GetMembers().OfType<IPropertySymbol>())
+            var currTypeForRefs = current;
+            while (currTypeForRefs != null && currTypeForRefs.SpecialType != SpecialType.System_Object)
             {
-                if (member.GetAttributes().Any(a => a.AttributeClass!.Name == "XmlIgnoreAttribute")) continue;
-
-                var propType = member.Type;
-                if (propType is INamedTypeSymbol namedProp)
+                foreach (var member in currTypeForRefs.GetMembers().OfType<IPropertySymbol>())
                 {
-                    if (namedProp.IsGenericType && (namedProp.ConstructedFrom.SpecialType == SpecialType.System_Collections_Generic_IEnumerable_T
-                        || namedProp.AllInterfaces.Any(i => i.IsGenericType && i.ConstructedFrom.SpecialType == SpecialType.System_Collections_Generic_IEnumerable_T)))
+                    if (member.GetAttributes().Any(a => a.AttributeClass!.Name == "XmlIgnoreAttribute")) continue;
+
+                    var propType = member.Type;
+                    if (propType is INamedTypeSymbol namedProp)
                     {
-                        var itemType = namedProp.TypeArguments.FirstOrDefault() as INamedTypeSymbol;
-                        if (itemType != null && itemType.TypeKind == TypeKind.Class && !itemType.IsAbstract && itemType.SpecialType == SpecialType.None
-                            && itemType.Constructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility == Accessibility.Public)
-                            && modelsToGenerate.Add(itemType))
+                        if (namedProp.IsGenericType && (namedProp.ConstructedFrom.SpecialType == SpecialType.System_Collections_Generic_IEnumerable_T
+                            || namedProp.AllInterfaces.Any(i => i.IsGenericType && i.ConstructedFrom.SpecialType == SpecialType.System_Collections_Generic_IEnumerable_T)))
                         {
-                            queue.Enqueue(itemType);
+                            var itemType = namedProp.TypeArguments.FirstOrDefault() as INamedTypeSymbol;
+                            if (itemType != null && itemType.TypeKind == TypeKind.Class && !itemType.IsAbstract && itemType.SpecialType == SpecialType.None
+                                && itemType.Constructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility == Accessibility.Public)
+                                && modelsToGenerate.Add(itemType))
+                            {
+                                queue.Enqueue(itemType);
+                            }
+                        }
+                        else if (namedProp.TypeKind == TypeKind.Class && !namedProp.IsAbstract && namedProp.SpecialType == SpecialType.None
+                            && namedProp.Constructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility == Accessibility.Public)
+                            && modelsToGenerate.Add(namedProp))
+                        {
+                            queue.Enqueue(namedProp);
+                        }
+                        else if (namedProp.TypeKind == TypeKind.Enum)
+                        {
+                            enumsToGenerate.Add(namedProp);
+                        }
+                        else if (namedProp.ConstructedFrom.SpecialType == SpecialType.System_Nullable_T && namedProp.TypeArguments.Length > 0 && namedProp.TypeArguments[0].TypeKind == TypeKind.Enum)
+                        {
+                            enumsToGenerate.Add((INamedTypeSymbol)namedProp.TypeArguments[0]);
                         }
                     }
-                    else if (namedProp.TypeKind == TypeKind.Class && !namedProp.IsAbstract && namedProp.SpecialType == SpecialType.None
-                        && namedProp.Constructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility == Accessibility.Public)
-                        && modelsToGenerate.Add(namedProp))
-                    {
-                        queue.Enqueue(namedProp);
-                    }
-                    else if (namedProp.TypeKind == TypeKind.Enum)
-                    {
-                        enumsToGenerate.Add(namedProp);
-                    }
-                    else if (namedProp.ConstructedFrom.SpecialType == SpecialType.System_Nullable_T && namedProp.TypeArguments.Length > 0 && namedProp.TypeArguments[0].TypeKind == TypeKind.Enum)
-                    {
-                        enumsToGenerate.Add((INamedTypeSymbol)namedProp.TypeArguments[0]);
-                    }
                 }
+                currTypeForRefs = currTypeForRefs.BaseType;
             }
         }
 
@@ -398,7 +403,7 @@ internal static partial class S3XmlGeneratedSerializer
         // Check if there are ShouldSerialize methods on the class or base types
         var methods = new List<IMethodSymbol>();
         var curr = model;
-        while (curr!.SpecialType != SpecialType.System_Object)
+        while (curr != null && curr.SpecialType != SpecialType.System_Object)
         {
             methods.AddRange(curr.GetMembers().OfType<IMethodSymbol>());
             curr = curr.BaseType;

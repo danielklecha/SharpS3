@@ -22,7 +22,7 @@ public class S3ObjectPayload : IDisposable
     /// <summary>
     /// MIME content type.
     /// </summary>
-    public string? ContentType { get; set; } = "binary/octet-stream";
+    public string? ContentType { get; set; } = Constants.ContentTypeOctetStream;
 
     /// <summary>
     /// Entity tag (ETag).
@@ -63,5 +63,6 @@ public class S3ObjectPayload : IDisposable
         {
             Stream.Dispose();
         }
+        GC.SuppressFinalize(this);
     }
 }

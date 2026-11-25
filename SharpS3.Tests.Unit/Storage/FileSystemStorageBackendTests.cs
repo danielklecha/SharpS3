@@ -3,15 +3,21 @@ namespace SharpS3.Tests.Unit;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SharpS3;
+using SharpS3.Dispatch;
 using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Protocol;
+using SharpS3.Serialization;
 using SharpS3.Storage;
+using SharpS3.Storage.FileSystem;
 
 [TestClass]
 public partial class FileSystemStorageBackendTests
@@ -808,6 +814,22 @@ public partial class FileSystemStorageBackendTests
         var copyRes = await _backend.CopyObjectAsync("edge-bucket", "srcdir/", "edge-bucket", "destdir/");
         copyRes.ETag.Should().Be("\"d41d8cd98f00b204e9800998ecf8427e\"");
 
+        // CopyObjectAsync directory with custom metadata
+        var dirCustomMeta = new Dictionary<string, string> { ["dir-key"] = "dir-val" };
+        var copyDirRes = await _backend.CopyObjectAsync("edge-bucket", "srcdir/", "edge-bucket", "destdir-meta/", dirCustomMeta);
+        copyDirRes.Should().NotBeNull();
+        var destDirMeta = await _backend.GetObjectMetadataAsync("edge-bucket", "destdir-meta/");
+        destDirMeta!.Metadata.Should().ContainKey("dir-key");
+
+        // CopyObjectAsync file with custom metadata
+        using var fileMs = new MemoryStream(new byte[] { 1, 2, 3 });
+        await _backend.PutObjectAsync("edge-bucket", "source-file.txt", fileMs, 3, "text/plain");
+        var fileCustomMeta = new Dictionary<string, string> { ["file-key"] = "file-val" };
+        var copyFileRes = await _backend.CopyObjectAsync("edge-bucket", "source-file.txt", "edge-bucket", "dest-file-meta.txt", fileCustomMeta);
+        copyFileRes.Should().NotBeNull();
+        var destFileMeta = await _backend.GetObjectMetadataAsync("edge-bucket", "dest-file-meta.txt");
+        destFileMeta!.Metadata.Should().ContainKey("file-key");
+
         // GetObjectMetadataAsync for non-existent directory
         var nonExistentDirMeta = await _backend.GetObjectMetadataAsync("edge-bucket", "no-such-dir/");
         nonExistentDirMeta.Should().BeNull();
@@ -867,10 +889,10 @@ public partial class FileSystemStorageBackendTests
         if (File.Exists(noMetaFilePath)) File.Delete(noMetaFilePath);
 
         var pNoMeta = await _backend.GetObjectAsync("edge2-bucket", noMetaKey);
-        using (pNoMeta.Stream) { pNoMeta.ContentType.Should().Be("binary/octet-stream"); }
+        using (pNoMeta.Stream) { pNoMeta.ContentType.Should().Be(Constants.ContentTypeOctetStream); }
 
         var pRangeNoMeta = await _backend.GetObjectAsync("edge2-bucket", noMetaKey, 0, 2);
-        using (pRangeNoMeta.Stream) { pRangeNoMeta.ContentType.Should().Be("binary/octet-stream"); }
+        using (pRangeNoMeta.Stream) { pRangeNoMeta.ContentType.Should().Be(Constants.ContentTypeOctetStream); }
 
         var versions = await _backend.ListObjectVersionsAsync("edge2-bucket");
         versions.Versions.Should().Contain(v => v.Key == noMetaKey);
@@ -1506,7 +1528,7 @@ public partial class FileSystemStorageBackendTests
             var act = async () => await _backend.PutObjectAsync("stream-fail-bucket", "custom-deleter.bin", failingStream4, 1024, "application/octet-stream");
             await act.Should().ThrowAsync<IOException>();
             recordedDeletedFile.Should().NotBeNull();
-            recordedDeletedFile.Should().EndWith("custom-deleter.bin");
+            recordedDeletedFile.Should().Contain("custom-deleter.bin");
         }
         finally
         {
@@ -1573,6 +1595,41 @@ public partial class FileSystemStorageBackendTests
         }
         _backend.ActiveWrites.Should().NotBeNull();
         _backend.ActiveWrites.IsEmpty.Should().BeTrue();
+
+        // 8. CompleteMultipartUpload failure when moving temp file deletes tempDestPath
+        var failMpu = await _backend.CreateMultipartUploadAsync("stream-fail-bucket", "fail-complete.bin");
+        using var partData = new MemoryStream(new byte[] { 1, 2, 3 });
+        await _backend.UploadPartAsync("stream-fail-bucket", "fail-complete.bin", failMpu.UploadId, 1, partData, 3);
+        // Make destPath a directory so AtomicReplaceFile throws
+        string destDirPath = Path.Combine(_tempDir, "stream-fail-bucket", "fail-complete.bin");
+        Directory.CreateDirectory(destDirPath);
+        var actFailComplete = async () => await _backend.CompleteMultipartUploadAsync("stream-fail-bucket", "fail-complete.bin", failMpu.UploadId, new CompleteMultipartUpload());
+        await actFailComplete.Should().ThrowAsync<Exception>();
+
+        FileSystemStorageBackend.IsTransientFileLockException(new IOException()).Should().BeTrue();
+        FileSystemStorageBackend.IsTransientFileLockException(new UnauthorizedAccessException()).Should().BeTrue();
+        FileSystemStorageBackend.IsTransientFileLockException(new InvalidOperationException()).Should().BeFalse();
+        FileSystemStorageBackend.IsTransientFileLockException(null!).Should().BeFalse();
+
+        Action actNullSource = () => FileSystemStorageBackend.AtomicReplaceFile(null!, "nonexistent-dest");
+        actNullSource.Should().Throw<ArgumentNullException>();
+
+        // 9. AtomicReplaceFile retry loop coverage on transient IOException
+        string tempSource = Path.Combine(_tempDir, "stream-fail-bucket", "retry-source.tmp");
+        string tempDest = Path.Combine(_tempDir, "stream-fail-bucket", "retry-dest.bin");
+        File.WriteAllText(tempSource, "source data");
+        // Open tempDest exclusively so first attempts fail
+        using (var lockFs = new FileStream(tempDest, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            var task = Task.Run(() =>
+            {
+                Thread.Sleep(25);
+                lockFs.Dispose();
+            });
+            FileSystemStorageBackend.AtomicReplaceFile(tempSource, tempDest);
+            await task;
+        }
+        File.Exists(tempDest).Should().BeTrue();
 
         // DeleteMultipleObjectsAsync with versionId
         var delMultiReq = new DeleteMultiple
@@ -1671,6 +1728,18 @@ public partial class FileSystemStorageBackendTests
         // 9. Path traversal outside bucket
         Action actTrav = () => _backend.GetObjectPath("test-objpath-bucket", "../escape.txt");
         actTrav.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+
+        // 10. Key longer than 1024 UTF-8 bytes throws KeyTooLongError
+        string longKey = new string('x', 1025);
+        Action actLongKey = () => _backend.GetObjectPath("test-objpath-bucket", longKey);
+        actLongKey.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.KeyTooLongError);
+
+        // 11. UploadPartCopyAsync to non-existent destination bucket throws NoSuchBucket
+        using var testSrcStream = new MemoryStream(new byte[] { 1, 2, 3 });
+        await _backend.PutObjectAsync("test-objpath-bucket", "copy-source.bin", testSrcStream, 3, "text/plain");
+        var up = await _backend.CreateMultipartUploadAsync("test-objpath-bucket", "copy-dest.bin");
+        var actMissingDestBucket = async () => await _backend.UploadPartCopyAsync("test-objpath-bucket", "copy-source.bin", "nonexistent-dest-bucket", "copy-dest.bin", up.UploadId, 1);
+        (await actMissingDestBucket.Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
     }
 
     private class ThrowingStream : Stream
@@ -1724,4 +1793,246 @@ public partial class FileSystemStorageBackendTests
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+
+    #region Remediations
+
+    [TestMethod]
+    public async Task CorsPreflight_OptionsRequest_WhenSignaturesEnabled_DoesNotRequireSignature()
+    {
+        var settings = new SharpS3Settings
+        {
+            EnableSignatures = true,
+            EmitCorsHeaders = true
+        };
+        settings.Credentials["TESTKEY"] = "SECRETKEY";
+        var server = new SharpS3Server(settings);
+
+        var headers = new Dictionary<string, string[]>
+        {
+            { "Origin", new[] { "https://example.com" } },
+            { "Access-Control-Request-Method", new[] { "GET" } }
+        };
+
+        // 1. Server receives unauthenticated OPTIONS request
+        var req = await server.ReceiveRequestAsync("OPTIONS", "/test-bucket/test-key", headers: headers);
+        req.Should().NotBeNull();
+        req.RequestType.Should().Be(S3RequestType.Options);
+
+        // 2. Dispatcher processes it successfully and applies CORS headers
+        var dispatcher = new S3RequestDispatcher(_backend, settings);
+        var resp = await dispatcher.DispatchAsync(req);
+        resp.StatusCode.Should().Be(200);
+        resp.Headers.Should().ContainKey("Access-Control-Allow-Origin");
+        resp.Headers["Access-Control-Allow-Origin"].Should().Be("*");
+    }
+
+    [TestMethod]
+    public async Task FileSystemStorageBackend_EmptyOrRootKey_PutObject_ThrowsInvalidRequest()
+    {
+        await _backend.CreateBucketAsync("root-key-bkt", null);
+
+        using var ms1 = new MemoryStream(new byte[] { 1 });
+        Func<Task> actSlash = async () => await _backend.PutObjectAsync("root-key-bkt", "/", ms1, 1, "text/plain");
+        (await actSlash.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+
+        using var ms2 = new MemoryStream(new byte[] { 1 });
+        Func<Task> actEmpty = async () => await _backend.PutObjectAsync("root-key-bkt", "", ms2, 1, "text/plain");
+        (await actEmpty.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+
+        using var ms3 = new MemoryStream(new byte[] { 1 });
+        Func<Task> actWhitespace = async () => await _backend.PutObjectAsync("root-key-bkt", "   ", ms3, 1, "text/plain");
+        (await actWhitespace.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+    }
+
+    [TestMethod]
+    public async Task FileSystemStorageBackend_EmptyOrRootKey_DeleteObject_ThrowsNoSuchKey()
+    {
+        await _backend.CreateBucketAsync("del-root-bkt", null);
+
+        Func<Task> actSlash = async () => await _backend.DeleteObjectAsync("del-root-bkt", "/");
+        (await actSlash.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchKey);
+
+        Func<Task> actEmpty = async () => await _backend.DeleteObjectAsync("del-root-bkt", "");
+        (await actEmpty.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchKey);
+
+        Func<Task> actWhitespace = async () => await _backend.DeleteObjectAsync("del-root-bkt", "   ");
+        (await actWhitespace.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchKey);
+    }
+
+    [TestMethod]
+    public async Task FileSystemStorageBackend_EmptyOrRootKey_CopyObject_ThrowsInvalidRequest()
+    {
+        await _backend.CreateBucketAsync("copy-root-bkt", null);
+        using var ms = new MemoryStream(new byte[] { 1 });
+        await _backend.PutObjectAsync("copy-root-bkt", "source.txt", ms, 1, "text/plain");
+
+        Func<Task> actDestSlash = async () => await _backend.CopyObjectAsync("copy-root-bkt", "source.txt", "copy-root-bkt", "/");
+        (await actDestSlash.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+
+        Func<Task> actDestEmpty = async () => await _backend.CopyObjectAsync("copy-root-bkt", "source.txt", "copy-root-bkt", "");
+        (await actDestEmpty.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+    }
+
+    [TestMethod]
+    public async Task SharpS3Client_InitiateMultipartUploadAsync_SendsContentTypeHeader()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var initResult = new InitiateMultipartUploadResult("bkt", "key", "upload-123");
+            string xml = SerializationHelper.SerializeXml(initResult);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(xml, Encoding.UTF8, "application/xml")
+            };
+        });
+
+        var options = new SharpS3ClientOptions
+        {
+            Endpoint = new Uri("http://localhost:8000"),
+            AccessKey = "AKIAIOSFODNN7EXAMPLE",
+            SecretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        };
+        var client = new SharpS3Client(options, new HttpClient(handler));
+
+        var result = await client.InitiateMultipartUploadAsync("bkt", "key", "application/custom-json");
+        result.Should().NotBeNull();
+        result.UploadId.Should().Be("upload-123");
+
+        handler.LastRequest.Should().NotBeNull();
+        handler.LastRequest!.Content.Should().NotBeNull();
+        handler.LastRequest.Content!.Headers.ContentType.Should().NotBeNull();
+        handler.LastRequest.Content.Headers.ContentType!.MediaType.Should().Be("application/custom-json");
+    }
+
+    [TestMethod]
+    public void ConditionalHeaderEvaluator_Matches_IfMatch_And_IfNoneMatch()
+    {
+        var req = new S3Request("GET", "/bkt/obj",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                { "if-match", new[] { "\"etag1\"", "\"etag2\"" } },
+                { "if-none-match", new[] { "\"etag3\"" } }
+            },
+            Stream.Null);
+
+        // 1. Matches if-match
+        ConditionalHeaderEvaluator.EvaluateConditionalHeaders(req, "\"etag1\"", DateTime.UtcNow, out bool notModified);
+        notModified.Should().BeFalse();
+
+        // 2. Fails if-match
+        Action actFailMatch = () => ConditionalHeaderEvaluator.EvaluateConditionalHeaders(req, "\"unknown\"", DateTime.UtcNow, out _);
+        actFailMatch.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.PreconditionFailed);
+
+        // 3. Matches if-none-match on GET -> notModified = true
+        var reqNoneMatch = new S3Request("GET", "/bkt/obj",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]> { { "if-none-match", new[] { "\"etag1\"" } } },
+            Stream.Null);
+
+        ConditionalHeaderEvaluator.EvaluateConditionalHeaders(reqNoneMatch, "\"etag1\"", DateTime.UtcNow, out bool notModified2);
+        notModified2.Should().BeTrue();
+    }
+
+    [TestMethod]
+    public void ConditionalHeaderEvaluator_CopySource_Preconditions()
+    {
+        var req = new S3Request("PUT", "/bkt/dest",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                { "x-amz-copy-source", new[] { "/src-bkt/src-key" } },
+                { "x-amz-copy-source-if-match", new[] { "\"correct-etag\"" } }
+            },
+            Stream.Null);
+
+        // Pass
+        ConditionalHeaderEvaluator.EvaluateCopySourceConditionalHeaders(req, "\"correct-etag\"", DateTime.UtcNow);
+
+        // Fail
+        Action actFail = () => ConditionalHeaderEvaluator.EvaluateCopySourceConditionalHeaders(req, "\"wrong-etag\"", DateTime.UtcNow);
+        actFail.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.PreconditionFailed);
+    }
+
+    [TestMethod]
+    public void S3RequestClassifier_ClassifiesCorrectly()
+    {
+        var t1 = S3RequestClassifier.Classify("HEAD", null, null, _ => false, _ => false, _ => null, _ => false, false, false);
+        t1.Should().Be(S3RequestType.ServiceExists);
+
+        var t2 = S3RequestClassifier.Classify("HEAD", "bkt", null, _ => false, _ => false, _ => null, _ => false, false, false);
+        t2.Should().Be(S3RequestType.BucketExists);
+
+        var t3 = S3RequestClassifier.Classify("HEAD", "bkt", "key", _ => false, _ => false, _ => null, _ => false, false, false);
+        t3.Should().Be(S3RequestType.ObjectExists);
+
+        var t4 = S3RequestClassifier.Classify("GET", null, null, _ => false, _ => false, _ => null, _ => false, false, false);
+        t4.Should().Be(S3RequestType.ListBuckets);
+
+        var t5 = S3RequestClassifier.Classify("GET", "bkt", null, q => q == "location", _ => false, _ => null, _ => false, false, false);
+        t5.Should().Be(S3RequestType.BucketReadLocation);
+
+        var t6 = S3RequestClassifier.Classify("GET", "bkt", "key", _ => false, _ => false, _ => null, _ => false, true, false);
+        t6.Should().Be(S3RequestType.ObjectReadRange);
+
+        var t7 = S3RequestClassifier.Classify("PUT", "bkt", "key", _ => false, _ => false, _ => null, _ => false, false, true);
+        t7.Should().Be(S3RequestType.ObjectCopy);
+
+        var t8 = S3RequestClassifier.Classify("OPTIONS", "bkt", "key", _ => false, _ => false, _ => null, _ => false, false, false);
+        t8.Should().Be(S3RequestType.Options);
+
+        var tNull = S3RequestClassifier.Classify(null!, null, null, _ => false, _ => false, _ => null, _ => false, false, false);
+        tNull.Should().Be(S3RequestType.Unknown);
+    }
+
+    [TestMethod]
+    public void FileSystemPathResolver_ValidatesPathsAndUploadIds()
+    {
+        FileSystemPathResolver.IsWindowsReservedName("CON").Should().BeTrue();
+        FileSystemPathResolver.IsWindowsReservedName("NUL.txt").Should().BeTrue();
+        FileSystemPathResolver.IsWindowsReservedName("normal_file.txt").Should().BeFalse();
+        FileSystemPathResolver.IsWindowsReservedName(null!).Should().BeFalse();
+        FileSystemPathResolver.IsWindowsReservedName("").Should().BeFalse();
+
+        FileSystemStorageBackend.IsWindowsReservedName("CON").Should().BeTrue();
+        FileSystemStorageBackend.IsWindowsReservedName("normal_file.txt").Should().BeFalse();
+        FileSystemStorageBackend.IsWindowsReservedName(null!).Should().BeFalse();
+        FileSystemStorageBackend.IsWindowsReservedName("").Should().BeFalse();
+
+        FileSystemPathResolver.InvalidFileNameChars.Should().NotBeEmpty();
+        FileSystemPathResolver.GetBucketMetaPath("C:\\test").Should().Be(Path.Combine("C:\\test", ".s3bucket.xml"));
+
+        FileSystemPathResolver.IsInternalMetadataFile(".s3bucket.xml").Should().BeTrue();
+        FileSystemPathResolver.IsInternalMetadataFile("item.txt.s3meta.xml").Should().BeTrue();
+        FileSystemPathResolver.IsInternalMetadataFile("regular.txt").Should().BeFalse();
+
+        Action actInvalidUpload = () => FileSystemPathResolver.ValidateUploadId("invalid/id");
+        actInvalidUpload.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.NoSuchUpload);
+
+        FileSystemPathResolver.IsDirectoryKey("folder/").Should().BeTrue();
+        FileSystemPathResolver.IsDirectoryKey("file.txt").Should().BeFalse();
+
+        FileSystemPathResolver.GetTargetPath("C:\\path\\folder\\", "folder/").Should().Be("C:\\path\\folder");
+
+        // Test PruneEmptyParentDirectories with null deleter (exercises Directory.Delete)
+        string testRoot = Path.Combine(_tempDir, "prune_test");
+        string testBucket = "bkt";
+        string bktPath = Path.Combine(testRoot, testBucket);
+        string deepDir = Path.Combine(bktPath, "a", "b", "c");
+        Directory.CreateDirectory(deepDir);
+        string deepFilePath = Path.Combine(deepDir, "file.txt");
+        FileSystemPathResolver.PruneEmptyParentDirectories(testRoot, testBucket, deepFilePath, "a/b/c/file.txt", null);
+        Directory.Exists(deepDir).Should().BeFalse();
+        Directory.Exists(bktPath).Should().BeTrue();
+    }
+
+    #endregion
 }

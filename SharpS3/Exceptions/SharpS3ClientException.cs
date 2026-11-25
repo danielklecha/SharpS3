@@ -34,12 +34,23 @@ public class SharpS3ClientException : Exception
     /// </summary>
     public string? RequestId { get; }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SharpS3ClientException"/> class with HTTP status code, message, and inner exception.
+    /// </summary>
+    /// <param name="statusCode">HTTP response status code.</param>
+    /// <param name="message">Error message describing the failure.</param>
+    /// <param name="innerException">Optional inner exception that caused this error.</param>
     public SharpS3ClientException(HttpStatusCode statusCode, string message, Exception? innerException = null)
         : base(message, innerException)
     {
         StatusCode = statusCode;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SharpS3ClientException"/> class with HTTP status code and S3 error payload.
+    /// </summary>
+    /// <param name="statusCode">HTTP response status code.</param>
+    /// <param name="error">Deserialized S3 error object.</param>
     public SharpS3ClientException(HttpStatusCode statusCode, Error error)
         : base($"S3 operation failed with status {(int)statusCode} ({statusCode}): {error.Code} - {error.Message}")
     {

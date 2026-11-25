@@ -1,4 +1,4 @@
-﻿namespace SharpS3.Storage;
+namespace SharpS3.Storage;
 
 using System;
 using System.Collections.Generic;
@@ -154,6 +154,11 @@ public class CallbackStorageBackend : IS3StorageBackend
     /// Copies an object.
     /// </summary>
     public Func<string, string, string, string, CancellationToken, Task<CopyObjectResult>>? CopyObject { get; set; }
+
+    /// <summary>
+    /// Copies an object, optionally replacing user metadata.
+    /// </summary>
+    public Func<string, string, string, string, Dictionary<string, string>?, CancellationToken, Task<CopyObjectResult>>? CopyObjectWithMetadata { get; set; }
 
     /// <summary>
     /// Deletes multiple objects.
@@ -346,8 +351,17 @@ public class CallbackStorageBackend : IS3StorageBackend
         => GetObject != null ? GetObject(bucket, key, rangeStart, rangeEnd, cancellationToken) : throw new S3Exception(new Error(ErrorCode.NoSuchKey));
 
     /// <inheritdoc />
-    public Task<string> PutObjectAsync(string bucket, string key, Stream data, long contentLength, string? contentType, Dictionary<string, string>? metadata = null, CancellationToken cancellationToken = default)
-        => PutObject != null ? PutObject(bucket, key, data, contentLength, contentType, metadata, cancellationToken) : Task.FromResult("\"" + Guid.NewGuid().ToString("N") + "\"");
+    public async Task<string> PutObjectAsync(string bucket, string key, Stream data, long contentLength, string? contentType, Dictionary<string, string>? metadata = null, CancellationToken cancellationToken = default)
+    {
+        if (PutObject != null)
+            return await PutObject(bucket, key, data, contentLength, contentType, metadata, cancellationToken).ConfigureAwait(false);
+
+        if (data != null && data != Stream.Null)
+        {
+            await data.CopyToAsync(Stream.Null, 81920, cancellationToken).ConfigureAwait(false);
+        }
+        return "\"" + Guid.NewGuid().ToString("N") + "\"";
+    }
 
     /// <inheritdoc />
     public Task DeleteObjectAsync(string bucket, string key, string? versionId = null, CancellationToken cancellationToken = default)
@@ -355,7 +369,17 @@ public class CallbackStorageBackend : IS3StorageBackend
 
     /// <inheritdoc />
     public Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, CancellationToken cancellationToken = default)
-        => CopyObject != null ? CopyObject(srcBucket, srcKey, destBucket, destKey, cancellationToken) : Task.FromResult(new CopyObjectResult { ETag = "\"" + Guid.NewGuid().ToString("N") + "\"", LastModified = DateTime.UtcNow });
+        => CopyObjectAsync(srcBucket, srcKey, destBucket, destKey, null, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, Dictionary<string, string>? metadata, CancellationToken cancellationToken = default)
+    {
+        if (CopyObjectWithMetadata != null)
+            return CopyObjectWithMetadata(srcBucket, srcKey, destBucket, destKey, metadata, cancellationToken);
+        if (CopyObject != null)
+            return CopyObject(srcBucket, srcKey, destBucket, destKey, cancellationToken);
+        return Task.FromResult(new CopyObjectResult { ETag = "\"" + Guid.NewGuid().ToString("N") + "\"", LastModified = DateTime.UtcNow });
+    }
 
     /// <inheritdoc />
     public Task<DeleteResult> DeleteMultipleObjectsAsync(string bucket, DeleteMultiple objects, CancellationToken cancellationToken = default)

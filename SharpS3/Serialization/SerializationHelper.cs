@@ -32,6 +32,7 @@ public static class SerializationHelper
 
         #region Private-Members
 
+        private static readonly UTF8Encoding _Utf8EncodingNoBom = new UTF8Encoding(false);
         private static readonly string _ByteOrderMarkUtf8 = Encoding.UTF8.GetString(Encoding.UTF8.GetPreamble());
 
         #endregion
@@ -81,7 +82,7 @@ public static class SerializationHelper
         {
             if (String.IsNullOrEmpty(xml)) throw new ArgumentNullException(nameof(xml));
 
-            using (TelemetryStage stage = RequestTelemetry.StartCurrentStage(S3ServerTelemetryNames.StageDeserialize))
+            using (TelemetryStage? stage = RequestTelemetry.StartCurrentStage(S3ServerTelemetryNames.StageDeserialize))
             {
                 try
                 {
@@ -122,7 +123,7 @@ public static class SerializationHelper
         {
             if (obj == null) throw new ArgumentNullException(nameof(obj));
 
-            using (TelemetryStage stage = RequestTelemetry.StartCurrentStage(S3ServerTelemetryNames.StageSerialize))
+            using (TelemetryStage? stage = RequestTelemetry.StartCurrentStage(S3ServerTelemetryNames.StageSerialize))
             {
                 try
                 {
@@ -145,7 +146,7 @@ public static class SerializationHelper
             // remove preamble if exists
             if (xml.StartsWith(_ByteOrderMarkUtf8, StringComparison.Ordinal))
             {
-                xml = xml.TrimStart(_ByteOrderMarkUtf8.ToCharArray());
+                xml = xml.Substring(_ByteOrderMarkUtf8.Length);
             }
 
             var settings = new XmlReaderSettings
@@ -168,7 +169,7 @@ public static class SerializationHelper
             {
                 var settings = new XmlWriterSettings
                 {
-                    Encoding = Encoding.UTF8,
+                    Encoding = _Utf8EncodingNoBom,
                     NewLineChars = Environment.NewLine,
                     ConformanceLevel = ConformanceLevel.Document,
                     Indent = pretty
@@ -179,15 +180,7 @@ public static class SerializationHelper
                     S3XmlGeneratedSerializer.SerializeObject(writer, obj, urlEncodeListingValues);
                     writer.Flush();
                     byte[] bytes = stream.ToArray();
-                    string ret = Encoding.UTF8.GetString(bytes, 0, bytes.Length);
-
-                    // remove preamble if exists
-                    if (ret.StartsWith(_ByteOrderMarkUtf8, StringComparison.Ordinal))
-                    {
-                        ret = ret.TrimStart(_ByteOrderMarkUtf8.ToCharArray());
-                    }
-
-                    return ret;
+                    return _Utf8EncodingNoBom.GetString(bytes, 0, bytes.Length);
                 }
             }
         }

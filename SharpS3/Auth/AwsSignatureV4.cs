@@ -15,6 +15,9 @@ using System.Text;
 /// </summary>
 public class AwsSignatureV4 : IDisposable
 {
+    /// <summary>
+    /// Hex-encoded SHA-256 hash of an empty payload.
+    /// </summary>
     public const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     private static readonly HashSet<string> HeaderIgnoreList = new(StringComparer.OrdinalIgnoreCase)
@@ -130,6 +133,22 @@ public class AwsSignatureV4 : IDisposable
     /// </summary>
     public string AuthorizationHeader { get; }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AwsSignatureV4"/> class with multi-value headers.
+    /// </summary>
+    /// <param name="timestamp">Timestamp string in ISO 8601 basic format.</param>
+    /// <param name="httpMethod">HTTP method (e.g. GET, PUT, POST).</param>
+    /// <param name="fullUrl">Full request URL including query parameters.</param>
+    /// <param name="accessKey">AWS access key ID.</param>
+    /// <param name="secretKey">AWS secret access key.</param>
+    /// <param name="region">AWS region identifier.</param>
+    /// <param name="service">AWS service identifier.</param>
+    /// <param name="headers">Collection of request headers with array values.</param>
+    /// <param name="signedHeaders">Optional explicit list of header names to include in the signature.</param>
+    /// <param name="requestBody">Optional request body object, byte array, or stream.</param>
+    /// <param name="payloadHashMode">Payload hashing mode.</param>
+    /// <param name="precomputedPayloadHash">Optional precomputed SHA-256 hash of the payload.</param>
+    /// <param name="requireHostHeader">Whether to require a host header to be present.</param>
     public AwsSignatureV4(
         string timestamp,
         string httpMethod,
@@ -161,6 +180,22 @@ public class AwsSignatureV4 : IDisposable
     {
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AwsSignatureV4"/> class with a <see cref="NameValueCollection"/> of headers.
+    /// </summary>
+    /// <param name="timestamp">Timestamp string in ISO 8601 basic format.</param>
+    /// <param name="httpMethod">HTTP method (e.g. GET, PUT, POST).</param>
+    /// <param name="fullUrl">Full request URL including query parameters.</param>
+    /// <param name="accessKey">AWS access key ID.</param>
+    /// <param name="secretKey">AWS secret access key.</param>
+    /// <param name="region">AWS region identifier.</param>
+    /// <param name="service">AWS service identifier.</param>
+    /// <param name="headers">Name-value collection of request headers.</param>
+    /// <param name="signedHeaders">Optional explicit list of header names to include in the signature.</param>
+    /// <param name="requestBody">Optional request body object, byte array, or stream.</param>
+    /// <param name="payloadHashMode">Payload hashing mode.</param>
+    /// <param name="precomputedPayloadHash">Optional precomputed SHA-256 hash of the payload.</param>
+    /// <param name="requireHostHeader">Whether to require a host header to be present.</param>
     public AwsSignatureV4(
         string timestamp,
         string httpMethod,
@@ -192,6 +227,22 @@ public class AwsSignatureV4 : IDisposable
     {
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AwsSignatureV4"/> class with single-value key-value headers.
+    /// </summary>
+    /// <param name="timestamp">Timestamp string in ISO 8601 basic format.</param>
+    /// <param name="httpMethod">HTTP method (e.g. GET, PUT, POST).</param>
+    /// <param name="fullUrl">Full request URL including query parameters.</param>
+    /// <param name="accessKey">AWS access key ID.</param>
+    /// <param name="secretKey">AWS secret access key.</param>
+    /// <param name="region">AWS region identifier.</param>
+    /// <param name="service">AWS service identifier.</param>
+    /// <param name="headers">Collection of request headers.</param>
+    /// <param name="signedHeaders">Optional explicit list of header names to include in the signature.</param>
+    /// <param name="requestBody">Optional request body object, byte array, or stream.</param>
+    /// <param name="payloadHashMode">Payload hashing mode.</param>
+    /// <param name="precomputedPayloadHash">Optional precomputed SHA-256 hash of the payload.</param>
+    /// <param name="requireHostHeader">Whether to require a host header to be present.</param>
     public AwsSignatureV4(
         string timestamp,
         string httpMethod,
@@ -265,7 +316,7 @@ public class AwsSignatureV4 : IDisposable
 
         if (!string.IsNullOrEmpty(precomputedPayloadHash))
         {
-            if (precomputedPayloadHash.StartsWith("STREAMING-", StringComparison.OrdinalIgnoreCase) ||
+            if (precomputedPayloadHash!.StartsWith("STREAMING-", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(precomputedPayloadHash, "UNSIGNED-PAYLOAD", StringComparison.OrdinalIgnoreCase))
             {
                 HashedPayload = precomputedPayloadHash.ToUpperInvariant();
@@ -337,8 +388,23 @@ public class AwsSignatureV4 : IDisposable
             path = "/" + path;
         }
 
-        path = Uri.UnescapeDataString(path);
-        return UriEncode(path, encodeSlash: false);
+        string[] segments = path.Split('/');
+        var encodedSegments = new string[segments.Length];
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (segments[i].Length == 0)
+            {
+                encodedSegments[i] = string.Empty;
+            }
+            else
+            {
+                string unescaped = Uri.UnescapeDataString(segments[i]);
+                encodedSegments[i] = UriEncode(unescaped, encodeSlash: true);
+            }
+        }
+
+        string result = string.Join("/", encodedSegments);
+        return result;
     }
 
     /// <summary>
@@ -611,5 +677,6 @@ public class AwsSignatureV4 : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
+        GC.SuppressFinalize(this);
     }
 }

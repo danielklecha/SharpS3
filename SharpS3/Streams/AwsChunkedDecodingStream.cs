@@ -25,6 +25,9 @@ public class AwsChunkedDecodingStream : Stream
     private int _CurrentChunkAvailable;
     private long _RemainingInUnbufferedChunk;
     private bool _EndOfStream;
+    private readonly byte[] _readBuffer = new byte[8192];
+    private int _readBufferPos;
+    private int _readBufferCount;
 
     /// <summary>
     /// Collected trailer headers, if any.
@@ -211,7 +214,7 @@ public class AwsChunkedDecodingStream : Stream
         }
 
         int toRead = (int)Math.Min(count, _RemainingInUnbufferedChunk);
-        int bytesRead = await _Inner.ReadAsync(buffer, offset, toRead, cancellationToken).ConfigureAwait(false);
+        int bytesRead = await ReadInnerBytesAsync(buffer, offset, toRead, cancellationToken).ConfigureAwait(false);
         if (bytesRead <= 0)
         {
             _EndOfStream = true;
@@ -279,7 +282,7 @@ public class AwsChunkedDecodingStream : Stream
         }
 
         int toRead = (int)Math.Min(count, _RemainingInUnbufferedChunk);
-        int bytesRead = _Inner.Read(buffer, offset, toRead);
+        int bytesRead = ReadInnerBytesSync(buffer, offset, toRead);
         if (bytesRead <= 0)
         {
             _EndOfStream = true;
@@ -348,7 +351,7 @@ public class AwsChunkedDecodingStream : Stream
         }
 
         int toRead = (int)Math.Min(buffer.Length, _RemainingInUnbufferedChunk);
-        int bytesRead = _Inner.Read(buffer.Slice(0, toRead));
+        int bytesRead = ReadInnerSpanSync(buffer.Slice(0, toRead));
         if (bytesRead <= 0)
         {
             _EndOfStream = true;
@@ -416,7 +419,7 @@ public class AwsChunkedDecodingStream : Stream
         }
 
         int toRead = (int)Math.Min(buffer.Length, _RemainingInUnbufferedChunk);
-        int bytesRead = await _Inner.ReadAsync(buffer.Slice(0, toRead), cancellationToken).ConfigureAwait(false);
+        int bytesRead = await ReadInnerMemoryAsync(buffer.Slice(0, toRead), cancellationToken).ConfigureAwait(false);
         if (bytesRead <= 0)
         {
             _EndOfStream = true;
@@ -450,7 +453,7 @@ public class AwsChunkedDecodingStream : Stream
             // Validate final 0-length chunk
             if (!string.IsNullOrEmpty(signature))
             {
-                bool validFinal = _Signer!.ValidateChunk(Array.Empty<byte>(), signature);
+                bool validFinal = _Signer!.ValidateChunk(Array.Empty<byte>(), signature!);
                 if (!validFinal)
                 {
                     throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature for final chunk."));
@@ -461,7 +464,7 @@ public class AwsChunkedDecodingStream : Stream
             string? trailerSig = await ReadTrailersAsync(cancellationToken).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(trailerSig))
             {
-                bool validTrailer = _Signer!.ValidateTrailer(Trailers, trailerSig);
+                bool validTrailer = _Signer!.ValidateTrailer(Trailers, trailerSig!);
                 if (!validTrailer)
                 {
                     throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The trailer signature does not match the computed trailer signature."));
@@ -484,7 +487,7 @@ public class AwsChunkedDecodingStream : Stream
         int totalRead = 0;
         while (totalRead < chunkSize)
         {
-            int n = await _Inner.ReadAsync(chunkData, totalRead, (int)chunkSize - totalRead, cancellationToken).ConfigureAwait(false);
+            int n = await ReadInnerBytesAsync(chunkData, totalRead, (int)chunkSize - totalRead, cancellationToken).ConfigureAwait(false);
             if (n <= 0)
             {
                 throw new EndOfStreamException($"Premature end of stream while reading chunk data (expected {chunkSize}, got {totalRead}).");
@@ -498,7 +501,7 @@ public class AwsChunkedDecodingStream : Stream
         // Verify chunk signature
         if (!string.IsNullOrEmpty(signature))
         {
-            bool valid = _Signer!.ValidateChunk(chunkData, signature);
+            bool valid = _Signer!.ValidateChunk(chunkData, signature!);
             if (!valid)
             {
                 throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature."));
@@ -575,30 +578,30 @@ public class AwsChunkedDecodingStream : Stream
     private async Task<string> ReadLineAsync(CancellationToken cancellationToken)
     {
         var sb = new StringBuilder();
-        byte[] b = new byte[1];
 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int n = await _Inner.ReadAsync(b, 0, 1, cancellationToken).ConfigureAwait(false);
-            if (n <= 0) break;
+            int b = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
+            if (b < 0) break;
 
-            if (b[0] == '\r')
+            if (b == '\r')
             {
-                int next = await _Inner.ReadAsync(b, 0, 1, cancellationToken).ConfigureAwait(false);
-                if (next > 0 && b[0] == '\n') break;
-                if (next > 0)
+                int next = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
+                if (next == '\n') break;
+                if (next >= 0)
                 {
-                    sb.Append((char)b[0]);
+                    sb.Append((char)b);
+                    sb.Append((char)next);
                     if (sb.Length > MaxLineLength)
                         throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
                 }
                 break;
             }
-            if (b[0] == '\n')
+            if (b == '\n')
                 break;
 
-            sb.Append((char)b[0]);
+            sb.Append((char)b);
             if (sb.Length > MaxLineLength)
             {
                 throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
@@ -610,11 +613,10 @@ public class AwsChunkedDecodingStream : Stream
 
     private async Task ConsumeCrLfAsync(CancellationToken cancellationToken)
     {
-        byte[] b = new byte[1];
-        int n = await _Inner.ReadAsync(b, 0, 1, cancellationToken).ConfigureAwait(false);
-        if (n > 0 && b[0] == '\r')
+        int b = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
+        if (b == '\r')
         {
-            await _Inner.ReadAsync(b, 0, 1, cancellationToken).ConfigureAwait(false);
+            await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -634,7 +636,7 @@ public class AwsChunkedDecodingStream : Stream
         {
             if (!string.IsNullOrEmpty(signature))
             {
-                bool validFinal = _Signer!.ValidateChunk(Array.Empty<byte>(), signature);
+                bool validFinal = _Signer!.ValidateChunk(Array.Empty<byte>(), signature!);
                 if (!validFinal)
                 {
                     throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature for final chunk."));
@@ -644,7 +646,7 @@ public class AwsChunkedDecodingStream : Stream
             string? trailerSig = ReadTrailersSync();
             if (!string.IsNullOrEmpty(trailerSig))
             {
-                bool validTrailer = _Signer!.ValidateTrailer(Trailers, trailerSig);
+                bool validTrailer = _Signer!.ValidateTrailer(Trailers, trailerSig!);
                 if (!validTrailer)
                 {
                     throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The trailer signature does not match the computed trailer signature."));
@@ -666,7 +668,7 @@ public class AwsChunkedDecodingStream : Stream
         int totalRead = 0;
         while (totalRead < chunkSize)
         {
-            int n = _Inner.Read(chunkData, totalRead, (int)chunkSize - totalRead);
+            int n = ReadInnerBytesSync(chunkData, totalRead, (int)chunkSize - totalRead);
             if (n <= 0)
             {
                 throw new EndOfStreamException($"Premature end of stream while reading chunk data (expected {chunkSize}, got {totalRead}).");
@@ -678,7 +680,7 @@ public class AwsChunkedDecodingStream : Stream
 
         if (!string.IsNullOrEmpty(signature))
         {
-            bool valid = _Signer!.ValidateChunk(chunkData, signature);
+            bool valid = _Signer!.ValidateChunk(chunkData, signature!);
             if (!valid)
             {
                 throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature."));
@@ -726,29 +728,29 @@ public class AwsChunkedDecodingStream : Stream
     private string ReadLineSync()
     {
         var sb = new StringBuilder();
-        byte[] b = new byte[1];
 
         while (true)
         {
-            int n = _Inner.Read(b, 0, 1);
-            if (n <= 0) break;
+            int b = ReadInnerByteSync();
+            if (b < 0) break;
 
-            if (b[0] == '\r')
+            if (b == '\r')
             {
-                int next = _Inner.Read(b, 0, 1);
-                if (next > 0 && b[0] == '\n') break;
-                if (next > 0)
+                int next = ReadInnerByteSync();
+                if (next == '\n') break;
+                if (next >= 0)
                 {
-                    sb.Append((char)b[0]);
+                    sb.Append((char)b);
+                    sb.Append((char)next);
                     if (sb.Length > MaxLineLength)
                         throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
                 }
                 break;
             }
-            if (b[0] == '\n')
+            if (b == '\n')
                 break;
 
-            sb.Append((char)b[0]);
+            sb.Append((char)b);
             if (sb.Length > MaxLineLength)
             {
                 throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
@@ -760,12 +762,140 @@ public class AwsChunkedDecodingStream : Stream
 
     private void ConsumeCrLfSync()
     {
-        int b = _Inner.ReadByte();
+        int b = ReadInnerByteSync();
         if (b == '\r')
         {
-            _ = _Inner.ReadByte();
+            _ = ReadInnerByteSync();
         }
     }
+
+    private async Task<int> ReadInnerByteAsync(CancellationToken cancellationToken)
+    {
+        if (_readBufferPos < _readBufferCount)
+        {
+            return _readBuffer[_readBufferPos++];
+        }
+
+        _readBufferPos = 0;
+        _readBufferCount = await _Inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, cancellationToken).ConfigureAwait(false);
+        if (_readBufferCount <= 0) return -1;
+        return _readBuffer[_readBufferPos++];
+    }
+
+    private int ReadInnerByteSync()
+    {
+        if (_readBufferPos < _readBufferCount)
+        {
+            return _readBuffer[_readBufferPos++];
+        }
+
+        _readBufferPos = 0;
+        _readBufferCount = _Inner.Read(_readBuffer, 0, _readBuffer.Length);
+        if (_readBufferCount <= 0) return -1;
+        return _readBuffer[_readBufferPos++];
+    }
+
+    private async Task<int> ReadInnerBytesAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        if (_readBufferPos < _readBufferCount)
+        {
+            int available = Math.Min(count, _readBufferCount - _readBufferPos);
+            Buffer.BlockCopy(_readBuffer, _readBufferPos, buffer, offset, available);
+            _readBufferPos += available;
+            return available;
+        }
+
+        if (count >= _readBuffer.Length)
+        {
+            return await _Inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+        }
+
+        _readBufferPos = 0;
+        _readBufferCount = await _Inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, cancellationToken).ConfigureAwait(false);
+        if (_readBufferCount <= 0) return 0;
+
+        int toCopy = Math.Min(count, _readBufferCount);
+        Buffer.BlockCopy(_readBuffer, 0, buffer, offset, toCopy);
+        _readBufferPos = toCopy;
+        return toCopy;
+    }
+
+    private int ReadInnerBytesSync(byte[] buffer, int offset, int count)
+    {
+        if (_readBufferPos < _readBufferCount)
+        {
+            int available = Math.Min(count, _readBufferCount - _readBufferPos);
+            Buffer.BlockCopy(_readBuffer, _readBufferPos, buffer, offset, available);
+            _readBufferPos += available;
+            return available;
+        }
+
+        if (count >= _readBuffer.Length)
+        {
+            return _Inner.Read(buffer, offset, count);
+        }
+
+        _readBufferPos = 0;
+        _readBufferCount = _Inner.Read(_readBuffer, 0, _readBuffer.Length);
+        if (_readBufferCount <= 0) return 0;
+
+        int toCopy = Math.Min(count, _readBufferCount);
+        Buffer.BlockCopy(_readBuffer, 0, buffer, offset, toCopy);
+        _readBufferPos = toCopy;
+        return toCopy;
+    }
+
+#if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
+    private int ReadInnerSpanSync(Span<byte> buffer)
+    {
+        if (_readBufferPos < _readBufferCount)
+        {
+            int available = Math.Min(buffer.Length, _readBufferCount - _readBufferPos);
+            _readBuffer.AsSpan(_readBufferPos, available).CopyTo(buffer);
+            _readBufferPos += available;
+            return available;
+        }
+
+        if (buffer.Length >= _readBuffer.Length)
+        {
+            return _Inner.Read(buffer);
+        }
+
+        _readBufferPos = 0;
+        _readBufferCount = _Inner.Read(_readBuffer, 0, _readBuffer.Length);
+        if (_readBufferCount <= 0) return 0;
+
+        int toCopy = Math.Min(buffer.Length, _readBufferCount);
+        _readBuffer.AsSpan(0, toCopy).CopyTo(buffer);
+        _readBufferPos = toCopy;
+        return toCopy;
+    }
+
+    private async ValueTask<int> ReadInnerMemoryAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (_readBufferPos < _readBufferCount)
+        {
+            int available = Math.Min(buffer.Length, _readBufferCount - _readBufferPos);
+            _readBuffer.AsMemory(_readBufferPos, available).CopyTo(buffer);
+            _readBufferPos += available;
+            return available;
+        }
+
+        if (buffer.Length >= _readBuffer.Length)
+        {
+            return await _Inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+
+        _readBufferPos = 0;
+        _readBufferCount = await _Inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, cancellationToken).ConfigureAwait(false);
+        if (_readBufferCount <= 0) return 0;
+
+        int toCopy = Math.Min(buffer.Length, _readBufferCount);
+        _readBuffer.AsMemory(0, toCopy).CopyTo(buffer);
+        _readBufferPos = toCopy;
+        return toCopy;
+    }
+#endif
 
     /// <inheritdoc />
     protected override void Dispose(bool disposing)

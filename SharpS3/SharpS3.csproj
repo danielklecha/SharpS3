@@ -17,7 +17,7 @@
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
-    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <!-- CS1591 XML documentation is enforced -->
   </PropertyGroup>
 
   <PropertyGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">
@@ -45,6 +45,10 @@
     <Using Include="SharpS3.Models" />
     <Using Include="SharpS3.Protocol" />
     <Using Include="SharpS3.Serialization" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="System.Buffers" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(SignAssembly)' != 'true'">

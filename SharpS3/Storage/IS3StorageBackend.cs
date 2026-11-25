@@ -160,6 +160,11 @@ public interface IS3StorageBackend
     /// </summary>
     Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Performs a server-side copy of an object, optionally replacing user metadata.
+    /// </summary>
+    Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, Dictionary<string, string>? metadata, CancellationToken cancellationToken = default);
+
     #endregion
 
     #region Multipart-Uploads

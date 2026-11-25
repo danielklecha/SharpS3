@@ -41,7 +41,7 @@ public class InMemoryStorageBackend : IS3StorageBackend
         /// <summary>
         /// Gets or sets the MIME content type of the stored object.
         /// </summary>
-        public string ContentType { get; set; } = "binary/octet-stream";
+        public string ContentType { get; set; } = Constants.ContentTypeOctetStream;
 
         /// <summary>
         /// Gets or sets the user-defined metadata dictionary.
@@ -259,11 +259,11 @@ public class InMemoryStorageBackend : IS3StorageBackend
         {
             Name = bucket,
             Prefix = prefix,
-            Delimiter = delimiter,
+            Delimiter = delimiter!,
             MaxKeys = max,
-            Marker = isV2 ? null : request.Marker,
-            ContinuationToken = isV2 ? request.ContinuationToken : null,
-            StartAfter = isV2 ? request.StartAfter : null
+            Marker = (isV2 ? null : request.Marker)!,
+            ContinuationToken = (isV2 ? request.ContinuationToken : null)!,
+            StartAfter = (isV2 ? request.StartAfter : null)!
         };
 
         string? last = null;
@@ -279,7 +279,7 @@ public class InMemoryStorageBackend : IS3StorageBackend
                 int i = key.IndexOf(delimiter, prefix.Length, StringComparison.Ordinal);
                 if (i >= 0)
                 {
-                    entry = key.Substring(0, i + delimiter.Length);
+                    entry = key.Substring(0, i + delimiter!.Length);
                     isPrefix = true;
                 }
             }
@@ -309,8 +309,8 @@ public class InMemoryStorageBackend : IS3StorageBackend
 
         if (r.IsTruncated)
         {
-            if (isV2) r.NextContinuationToken = last;
-            else r.NextMarker = last;
+            if (isV2) r.NextContinuationToken = last!;
+            else r.NextMarker = last!;
         }
 
         if (isV2) r.KeyCount = r.Contents.Count + r.CommonPrefixes.Count;
@@ -574,7 +574,7 @@ public class InMemoryStorageBackend : IS3StorageBackend
             Data = bytes,
             ETag = etag,
             LastModified = DateTime.UtcNow,
-            ContentType = string.IsNullOrEmpty(contentType) ? "binary/octet-stream" : contentType,
+            ContentType = string.IsNullOrEmpty(contentType) ? Constants.ContentTypeOctetStream : contentType!,
             Metadata = metadata != null ? new Dictionary<string, string>(metadata, StringComparer.OrdinalIgnoreCase) : null
         };
 
@@ -613,6 +613,10 @@ public class InMemoryStorageBackend : IS3StorageBackend
 
     /// <inheritdoc />
     public Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, CancellationToken cancellationToken = default)
+        => CopyObjectAsync(srcBucket, srcKey, destBucket, destKey, null, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, Dictionary<string, string>? metadata, CancellationToken cancellationToken = default)
     {
         var srcB = GetBucket(srcBucket);
         if (!srcB.TryGetValue(srcKey, out var srcObj))
@@ -628,7 +632,13 @@ public class InMemoryStorageBackend : IS3StorageBackend
             ETag = srcObj.ETag,
             LastModified = DateTime.UtcNow,
             ContentType = srcObj.ContentType,
-            Metadata = srcObj.Metadata != null ? new Dictionary<string, string>(srcObj.Metadata, StringComparer.OrdinalIgnoreCase) : null
+            Metadata = metadata != null
+                ? new Dictionary<string, string>(metadata, StringComparer.OrdinalIgnoreCase)
+                : (srcObj.Metadata != null ? new Dictionary<string, string>(srcObj.Metadata, StringComparer.OrdinalIgnoreCase) : null),
+            Tags = srcObj.Tags != null ? SerializationHelper.CopyObject(srcObj.Tags) : null,
+            Acl = srcObj.Acl,
+            LegalHold = srcObj.LegalHold,
+            Retention = srcObj.Retention
         };
 
         destB[destKey] = destObj;
@@ -917,13 +927,25 @@ public class InMemoryStorageBackend : IS3StorageBackend
             throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
 
         byte[] srcData = srcObj.Data;
-        long start = rangeStart ?? 0;
-        long end = rangeEnd ?? (srcData.Length - 1);
-        if (start < 0 || start > end || start >= srcData.Length)
-            throw new S3Exception(new Error(ErrorCode.InvalidRange));
-        if (end >= srcData.Length) end = srcData.Length - 1;
+        long start;
+        long end;
+        if (srcData.Length == 0)
+        {
+            if (rangeStart.HasValue && rangeStart.Value != 0)
+                throw new S3Exception(new Error(ErrorCode.InvalidRange));
+            start = 0;
+            end = 0;
+        }
+        else
+        {
+            start = rangeStart ?? 0;
+            end = rangeEnd ?? (srcData.Length - 1);
+            if (start < 0 || start > end || start >= srcData.Length)
+                throw new S3Exception(new Error(ErrorCode.InvalidRange));
+            if (end >= srcData.Length) end = srcData.Length - 1;
+        }
 
-        long lengthLong = end - start + 1;
+        long lengthLong = (srcData.Length == 0) ? 0 : (end - start + 1);
         if (MaxObjectSize.HasValue && lengthLong > MaxObjectSize.Value)
             throw new S3Exception(new Error(ErrorCode.EntityTooLarge));
 
@@ -990,6 +1012,13 @@ public class InMemoryStorageBackend : IS3StorageBackend
             if (read < contentLength)
             {
                 Array.Resize(ref bytes, read);
+            }
+            else
+            {
+                // Trigger EOF check on wrapping verifying streams (e.g., Sha256PayloadVerifyingStream, Md5PayloadVerifyingStream)
+                // so that payload verification occurs before backend commit.
+                byte[] oneByte = new byte[1];
+                await data.ReadAsync(oneByte, 0, 1, cancellationToken).ConfigureAwait(false);
             }
 
             return bytes;

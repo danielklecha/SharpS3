@@ -357,8 +357,8 @@ public class S3Request : IS3Request
     {
         HttpMethod = httpMethod?.ToUpperInvariant() ?? throw new ArgumentNullException(nameof(httpMethod));
         RawPath = path ?? "/";
-        QueryParameters = queryParameters ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        Headers = headers ?? new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        QueryParameters = ToCaseInsensitiveDictionary(queryParameters);
+        Headers = ToCaseInsensitiveDictionary(headers);
         BodyStream = bodyStream ?? Stream.Null;
         _Settings = settings ?? new SharpS3Settings();
 
@@ -465,8 +465,8 @@ public class S3Request : IS3Request
 
         ContentSha256 = RetrieveHeaderValue("x-amz-content-sha256");
         string? contentEncoding = RetrieveHeaderValue("content-encoding");
-        if ((!string.IsNullOrEmpty(ContentSha256) && ContentSha256.IndexOf("streaming", StringComparison.OrdinalIgnoreCase) >= 0)
-            || (!string.IsNullOrEmpty(contentEncoding) && contentEncoding.IndexOf("aws-chunked", StringComparison.OrdinalIgnoreCase) >= 0))
+        if ((!string.IsNullOrEmpty(ContentSha256) && ContentSha256!.IndexOf("streaming", StringComparison.OrdinalIgnoreCase) >= 0)
+            || (!string.IsNullOrEmpty(contentEncoding) && contentEncoding!.IndexOf("aws-chunked", StringComparison.OrdinalIgnoreCase) >= 0))
         {
             Chunked = true;
             BodyStream = new SharpS3.Streams.AwsChunkedDecodingStream(BodyStream);
@@ -484,7 +484,7 @@ public class S3Request : IS3Request
         string? rangeHeader = RetrieveHeaderValue("range");
         if (!string.IsNullOrEmpty(rangeHeader))
         {
-            if (TryParseRangeHeader(rangeHeader, out var start, out var end, out var suffix))
+            if (TryParseRangeHeader(rangeHeader!, out var start, out var end, out var suffix))
             {
                 RangeStart = start;
                 RangeEnd = end;
@@ -498,10 +498,10 @@ public class S3Request : IS3Request
             _CopySourceHeaderPresent = true;
             try
             {
-                ParseCopySourceHeader(copySource);
+                ParseCopySourceHeader(copySource!);
                 string? copySourceRange = RetrieveHeaderValue("x-amz-copy-source-range");
                 if (!string.IsNullOrEmpty(copySourceRange))
-                    ParseCopySourceRangeHeader(copySourceRange);
+                    ParseCopySourceRangeHeader(copySourceRange!);
             }
             catch (S3Exception ex)
             {
@@ -535,7 +535,7 @@ public class S3Request : IS3Request
             SignatureVersion = S3SignatureVersion.Version4;
             if (!string.IsNullOrEmpty(amzCred))
             {
-                string[] parts = amzCred.Split('/');
+                string[] parts = amzCred!.Split('/');
                 AccessKey = parts[0].Trim();
                 if (parts.Length >= 5)
                 {
@@ -544,7 +544,7 @@ public class S3Request : IS3Request
             }
             if (!string.IsNullOrEmpty(amzSignedHeaders))
             {
-                SignedHeaders = amzSignedHeaders.Split(';').Select(s => s.Trim().ToLowerInvariant()).ToList();
+                SignedHeaders = amzSignedHeaders!.Split(';').Select(s => s.Trim().ToLowerInvariant()).ToList();
             }
         }
 
@@ -616,7 +616,7 @@ public class S3Request : IS3Request
             ? _Settings.GetMatchingBaseDomain(Hostname)
             : null;
 
-        if (!isIp && !string.IsNullOrEmpty(matchedBaseDomain) && Hostname.EndsWith(matchedBaseDomain, StringComparison.OrdinalIgnoreCase) && Hostname.Length > matchedBaseDomain.Length)
+        if (!isIp && !string.IsNullOrEmpty(matchedBaseDomain) && Hostname.EndsWith(matchedBaseDomain!, StringComparison.OrdinalIgnoreCase) && Hostname.Length > matchedBaseDomain!.Length)
         {
             RequestStyle = S3RequestStyle.VirtualHostedStyle;
             BaseDomain = matchedBaseDomain;
@@ -655,142 +655,17 @@ public class S3Request : IS3Request
 
     private void SetRequestType()
     {
-        switch (HttpMethod)
-        {
-            case "HEAD":
-                if (string.IsNullOrEmpty(Bucket) && string.IsNullOrEmpty(Key))
-                    RequestType = S3RequestType.ServiceExists;
-                else if (!string.IsNullOrEmpty(Bucket) && string.IsNullOrEmpty(Key))
-                    RequestType = S3RequestType.BucketExists;
-                else if (!string.IsNullOrEmpty(Bucket) && !string.IsNullOrEmpty(Key))
-                    RequestType = S3RequestType.ObjectExists;
-                break;
-
-            case "GET":
-                if (string.IsNullOrEmpty(Bucket) && string.IsNullOrEmpty(Key))
-                {
-                    RequestType = S3RequestType.ListBuckets;
-                }
-                else if (!string.IsNullOrEmpty(Bucket) && string.IsNullOrEmpty(Key))
-                {
-                    if (QuerystringExists("acl"))
-                        RequestType = S3RequestType.BucketReadAcl;
-                    else if (QuerystringExists("location"))
-                        RequestType = S3RequestType.BucketReadLocation;
-                    else if (QuerystringExists("logging"))
-                        RequestType = S3RequestType.BucketReadLogging;
-                    else if (QuerystringExists("tagging"))
-                        RequestType = S3RequestType.BucketReadTags;
-                    else if (QuerystringExists("uploads"))
-                        RequestType = S3RequestType.BucketReadMultipartUploads;
-                    else if (QuerystringExists("versions"))
-                        RequestType = S3RequestType.BucketReadVersions;
-                    else if (QuerystringExists("versioning"))
-                        RequestType = S3RequestType.BucketReadVersioning;
-                    else if (QuerystringExists("website"))
-                        RequestType = S3RequestType.BucketReadWebsite;
-                    else
-                        RequestType = S3RequestType.BucketRead;
-                }
-                else if (!string.IsNullOrEmpty(Bucket) && !string.IsNullOrEmpty(Key))
-                {
-                    if (HeaderExists("range") && (RangeStart != null || RangeSuffixLength != null))
-                        RequestType = S3RequestType.ObjectReadRange;
-                    else if (QuerystringExists("acl"))
-                        RequestType = S3RequestType.ObjectReadAcl;
-                    else if (QuerystringExists("legal-hold"))
-                        RequestType = S3RequestType.ObjectReadLegalHold;
-                    else if (QuerystringExistsAny("uploadid", "uploadId", "UploadId"))
-                        RequestType = S3RequestType.ObjectReadParts;
-                    else if (QuerystringExists("retention"))
-                        RequestType = S3RequestType.ObjectReadRetention;
-                    else if (QuerystringExists("tagging"))
-                        RequestType = S3RequestType.ObjectReadTags;
-                    else
-                        RequestType = S3RequestType.ObjectRead;
-                }
-                break;
-
-            case "PUT":
-                if (!string.IsNullOrEmpty(Bucket) && string.IsNullOrEmpty(Key))
-                {
-                    if (QuerystringExists("acl"))
-                        RequestType = S3RequestType.BucketWriteAcl;
-                    else if (QuerystringExists("logging"))
-                        RequestType = S3RequestType.BucketWriteLogging;
-                    else if (QuerystringExists("tagging"))
-                        RequestType = S3RequestType.BucketWriteTags;
-                    else if (QuerystringExists("versioning"))
-                        RequestType = S3RequestType.BucketWriteVersioning;
-                    else if (QuerystringExists("website"))
-                        RequestType = S3RequestType.BucketWriteWebsite;
-                    else
-                        RequestType = S3RequestType.BucketWrite;
-                }
-                else if (!string.IsNullOrEmpty(Bucket) && !string.IsNullOrEmpty(Key))
-                {
-                    if (QuerystringExists("tagging"))
-                        RequestType = S3RequestType.ObjectWriteTags;
-                    else if (QuerystringExists("acl"))
-                        RequestType = S3RequestType.ObjectWriteAcl;
-                    else if (QuerystringExists("legal-hold"))
-                        RequestType = S3RequestType.ObjectWriteLegalHold;
-                    else if (QuerystringExists("retention"))
-                        RequestType = S3RequestType.ObjectWriteRetention;
-                    else if (QuerystringExistsAny("partnumber", "partNumber", "PartNumber") && QuerystringExistsAny("uploadid", "uploadId", "UploadId"))
-                        RequestType = _CopySourceHeaderPresent ? S3RequestType.ObjectUploadPartCopy : S3RequestType.ObjectUploadPart;
-                    else if (_CopySourceHeaderPresent)
-                        RequestType = S3RequestType.ObjectCopy;
-                    else
-                        RequestType = S3RequestType.ObjectWrite;
-                }
-                break;
-
-            case "POST":
-                if (!string.IsNullOrEmpty(Bucket))
-                {
-                    if (QuerystringExists("delete"))
-                        RequestType = S3RequestType.ObjectDeleteMultiple;
-
-                    if (!string.IsNullOrEmpty(Key))
-                    {
-                        if (QuerystringExists("restore"))
-                            RequestType = S3RequestType.ObjectRestore;
-                        if (QuerystringExists("select") && QuerystringExists("select-type") && RetrieveQueryValue("select-type") == "2")
-                            RequestType = S3RequestType.ObjectSelectContent;
-                        if (QuerystringExistsAny("uploadid", "uploadId", "UploadId"))
-                            RequestType = S3RequestType.ObjectCompleteMultipartUpload;
-                        if (QuerystringExists("uploads"))
-                            RequestType = S3RequestType.ObjectCreateMultipartUpload;
-                    }
-                }
-                break;
-
-            case "DELETE":
-                if (!string.IsNullOrEmpty(Bucket) && string.IsNullOrEmpty(Key))
-                {
-                    if (QuerystringExists("acl"))
-                        RequestType = S3RequestType.BucketDeleteAcl;
-                    else if (QuerystringExists("tagging"))
-                        RequestType = S3RequestType.BucketDeleteTags;
-                    else if (QuerystringExists("website"))
-                        RequestType = S3RequestType.BucketDeleteWebsite;
-                    else
-                        RequestType = S3RequestType.BucketDelete;
-                }
-                else if (!string.IsNullOrEmpty(Bucket) && !string.IsNullOrEmpty(Key))
-                {
-                    if (QuerystringExists("acl"))
-                        RequestType = S3RequestType.ObjectDeleteAcl;
-                    else if (QuerystringExists("tagging"))
-                        RequestType = S3RequestType.ObjectDeleteTags;
-                    else if (QuerystringExistsAny("uploadid", "uploadId", "UploadId"))
-                        RequestType = S3RequestType.ObjectAbortMultipartUpload;
-                    else
-                        RequestType = S3RequestType.ObjectDelete;
-                }
-                break;
-        }
+        bool hasRange = HeaderExists("range") && (RangeStart != null || RangeSuffixLength != null);
+        RequestType = S3RequestClassifier.Classify(
+            HttpMethod,
+            Bucket,
+            Key,
+            QuerystringExists,
+            QuerystringExistsAny,
+            RetrieveQueryValue,
+            HeaderExists,
+            hasRange,
+            _CopySourceHeaderPresent);
     }
 
     private void ParseAuthorizationHeader()
@@ -798,7 +673,7 @@ public class S3Request : IS3Request
         if (string.IsNullOrEmpty(Authorization))
             return;
 
-        string[] outer = Authorization.Split(new[] { ' ' }, 2);
+        string[] outer = Authorization!.Split(new[] { ' ' }, 2);
         if (outer.Length < 2) return;
 
         if (outer[0].Equals("AWS", StringComparison.OrdinalIgnoreCase))
@@ -887,47 +762,20 @@ public class S3Request : IS3Request
     /// </summary>
     internal static bool TryParseRangeHeader(string header, out long? start, out long? end, out long? suffixLength)
     {
-        start = null;
-        end = null;
-        suffixLength = null;
+        return RangeHeaderParser.TryParse(header, out start, out end, out suffixLength);
+    }
 
-        if (string.IsNullOrWhiteSpace(header)) return false;
-
-        string value = header.Trim();
-        if (!value.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) return false;
-
-        value = value.Substring(6).Trim();
-        if (value.IndexOf(',') >= 0) return false;
-
-        int dash = value.IndexOf('-');
-        if (dash < 0 || dash != value.LastIndexOf('-')) return false;
-
-        string first = value.Substring(0, dash).Trim();
-        string last = value.Substring(dash + 1).Trim();
-
-        if (first.Length == 0 && last.Length == 0) return false;
-
-        if (first.Length == 0)
+    private static Dictionary<string, TValue> ToCaseInsensitiveDictionary<TValue>(IReadOnlyDictionary<string, TValue>? source)
+    {
+        var dict = new Dictionary<string, TValue>(StringComparer.OrdinalIgnoreCase);
+        if (source != null)
         {
-            if (!long.TryParse(last, NumberStyles.None, CultureInfo.InvariantCulture, out long suffix)) return false;
-            suffixLength = suffix;
-            return true;
+            foreach (var kvp in source)
+            {
+                dict[kvp.Key] = kvp.Value;
+            }
         }
-
-        if (!long.TryParse(first, NumberStyles.None, CultureInfo.InvariantCulture, out long firstPos)) return false;
-
-        if (last.Length == 0)
-        {
-            start = firstPos;
-            return true;
-        }
-
-        if (!long.TryParse(last, NumberStyles.None, CultureInfo.InvariantCulture, out long lastPos)) return false;
-        if (lastPos < firstPos) return false;
-
-        start = firstPos;
-        end = lastPos;
-        return true;
+        return dict;
     }
 
     #endregion
