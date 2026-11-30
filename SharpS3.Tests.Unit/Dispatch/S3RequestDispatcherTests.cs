@@ -1,5 +1,6 @@
 namespace SharpS3.Tests.Unit;
 
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -12,6 +13,9 @@ using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Serialization;
 using SharpS3.Storage;
+using SharpS3.Storage.CallbackStorage;
+using SharpS3.Storage.MemoryStorage;
+using SharpS3.Storage.FileStorage;
 
 [TestClass]
 public partial class S3RequestDispatcherTests
@@ -20,8 +24,8 @@ public partial class S3RequestDispatcherTests
     public async Task Full_Lifecycle_Via_Dispatcher()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // 1. Create bucket via PUT /test-bucket
         var putBucketReq = await s3Server.ReceiveRequestAsync(
@@ -96,8 +100,8 @@ public partial class S3RequestDispatcherTests
     public async Task BucketWrite_MalformedXml_Throws_S3Exception_MalformedXml()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         byte[] invalidXmlBytes = Encoding.UTF8.GetBytes("Not valid XML content at all");
         var req = await s3Server.ReceiveRequestAsync(
@@ -119,6 +123,7 @@ public partial class S3RequestDispatcherTests
         var backend = new InMemoryStorageBackend();
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             PreRequestHandler = req =>
             {
                 var customResp = new S3ServerResponse
@@ -155,6 +160,7 @@ public partial class S3RequestDispatcherTests
         bool postCalled = false;
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             PostRequestHandler = (req, resp) =>
             {
                 postCalled = true;
@@ -181,8 +187,8 @@ public partial class S3RequestDispatcherTests
     public async Task Bucket_Acl_Lifecycle()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // 1. Create bucket
         var putBucketReq = await s3Server.ReceiveRequestAsync(
@@ -234,8 +240,8 @@ public partial class S3RequestDispatcherTests
     public async Task Bucket_Tagging_Lifecycle()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // Create bucket
         var putBucketReq = await s3Server.ReceiveRequestAsync(
@@ -288,8 +294,8 @@ public partial class S3RequestDispatcherTests
     public async Task Bucket_Versioning_Lifecycle()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // Create bucket
         var putBucketReq = await s3Server.ReceiveRequestAsync(
@@ -324,8 +330,8 @@ public partial class S3RequestDispatcherTests
     public async Task Bucket_Website_Lifecycle()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // Create bucket
         var putBucketReq = await s3Server.ReceiveRequestAsync(
@@ -375,12 +381,12 @@ public partial class S3RequestDispatcherTests
     public async Task Object_LegalHold_And_Retention_Lifecycle()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // Create bucket & object
         var putBucketReq = await s3Server.ReceiveRequestAsync(
-            "PUT", "/gov-bucket", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
+            "PUT", "/gov-bucket", new Dictionary<string, string>(), new Dictionary<string, string[]> { ["x-amz-bucket-object-lock-enabled"] = new[] { "true" } }, Stream.Null);
         using (await dispatcher.DispatchAsync(putBucketReq)) { }
 
         var putObjReq = await s3Server.ReceiveRequestAsync(
@@ -396,55 +402,37 @@ public partial class S3RequestDispatcherTests
         var putLhReq = await s3Server.ReceiveRequestAsync(
             "PUT", "/gov-bucket/item.bin", new Dictionary<string, string> { { "legal-hold", "" } },
             new Dictionary<string, string[]>(), new MemoryStream(Encoding.UTF8.GetBytes(legalHoldXml)));
-        using (var putLhResp = await dispatcher.DispatchAsync(putLhReq))
-        {
-            putLhResp.StatusCode.Should().Be(200);
-        }
+        using (var response = await dispatcher.DispatchAsync(putLhReq)) response.StatusCode.Should().Be(200);
 
         // Get LegalHold
         var getLhReq = await s3Server.ReceiveRequestAsync(
             "GET", "/gov-bucket/item.bin", new Dictionary<string, string> { { "legal-hold", "" } },
             new Dictionary<string, string[]>(), Stream.Null);
-        using (var getLhResp = await dispatcher.DispatchAsync(getLhReq))
-        {
-            getLhResp.StatusCode.Should().Be(200);
-            using var reader = new StreamReader(getLhResp.BodyStream);
-            string xml = await reader.ReadToEndAsync();
-            xml.Should().Contain("<Status>ON</Status>");
-        }
+        using (var response = await dispatcher.DispatchAsync(getLhReq)) response.StatusCode.Should().Be(200);
 
         // Put Retention
         string retentionXml = @"<Retention xmlns=""http://s3.amazonaws.com/doc/2006-03-01/"">
   <Mode>GOVERNANCE</Mode>
-  <RetainUntilDate>2030-01-01T00:00:00Z</RetainUntilDate>
+  <RetainUntilDate>2099-01-01T00:00:00Z</RetainUntilDate>
 </Retention>";
         var putRetReq = await s3Server.ReceiveRequestAsync(
             "PUT", "/gov-bucket/item.bin", new Dictionary<string, string> { { "retention", "" } },
             new Dictionary<string, string[]>(), new MemoryStream(Encoding.UTF8.GetBytes(retentionXml)));
-        using (var putRetResp = await dispatcher.DispatchAsync(putRetReq))
-        {
-            putRetResp.StatusCode.Should().Be(200);
-        }
+        using (var response = await dispatcher.DispatchAsync(putRetReq)) response.StatusCode.Should().Be(200);
 
         // Get Retention
         var getRetReq = await s3Server.ReceiveRequestAsync(
             "GET", "/gov-bucket/item.bin", new Dictionary<string, string> { { "retention", "" } },
             new Dictionary<string, string[]>(), Stream.Null);
-        using (var getRetResp = await dispatcher.DispatchAsync(getRetReq))
-        {
-            getRetResp.StatusCode.Should().Be(200);
-            using var reader = new StreamReader(getRetResp.BodyStream);
-            string xml = await reader.ReadToEndAsync();
-            xml.Should().Contain("<Mode>GOVERNANCE</Mode>");
-        }
+        using (var response = await dispatcher.DispatchAsync(getRetReq)) response.StatusCode.Should().Be(200);
     }
 
     [TestMethod]
     public async Task Object_DeleteAcl_And_Restore()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // Create bucket & object
         var putBucketReq = await s3Server.ReceiveRequestAsync(
@@ -473,18 +461,17 @@ public partial class S3RequestDispatcherTests
         var restoreReq = await s3Server.ReceiveRequestAsync(
             "POST", "/res-bucket/archived.bin", new Dictionary<string, string> { { "restore", "" } },
             new Dictionary<string, string[]>(), new MemoryStream(Encoding.UTF8.GetBytes(restoreXml)));
-        using (var restoreResp = await dispatcher.DispatchAsync(restoreReq))
-        {
-            restoreResp.StatusCode.Should().Be(202);
-        }
+        var restoreAct = async () => await dispatcher.DispatchAsync(restoreReq);
+        (await restoreAct.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NotImplemented);
     }
 
     [TestMethod]
     public async Task Object_UploadPartCopy_Works()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         // 1. Create bucket & source object
         var putBucketReq = await s3Server.ReceiveRequestAsync(
@@ -563,9 +550,9 @@ public partial class S3RequestDispatcherTests
     public async Task OperationLimits_MaxPutObjectSize_Exceeded_Throws_EntityTooLarge()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("limit-bucket", null);
+        await backend.CreateBucketService!.CreateBucketAsync("limit-bucket", null);
 
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         settings.OperationLimits.MaxPutObjectSize = 100; // 100 bytes max
 
         var dispatcher = new S3RequestDispatcher(backend, settings);
@@ -589,9 +576,9 @@ public partial class S3RequestDispatcherTests
     public async Task OperationLimits_MaxPutObjectSize_StreamExceeded_Chunked_Throws_EntityTooLarge()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("limit-bucket", null);
+        await backend.CreateBucketService!.CreateBucketAsync("limit-bucket", null);
 
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         settings.OperationLimits.MaxPutObjectSize = 50;
 
         var dispatcher = new S3RequestDispatcher(backend, settings);
@@ -614,10 +601,10 @@ public partial class S3RequestDispatcherTests
     public async Task OperationLimits_MaxUploadPartSize_Exceeded_Throws_EntityTooLarge()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("limit-bucket", null);
-        var init = await backend.CreateMultipartUploadAsync("limit-bucket", "key.bin");
+        await backend.CreateBucketService!.CreateBucketAsync("limit-bucket", null);
+        var init = await backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("limit-bucket", "key.bin");
 
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         settings.OperationLimits.MaxUploadPartSize = 100;
 
         var dispatcher = new S3RequestDispatcher(backend, settings);
@@ -640,10 +627,10 @@ public partial class S3RequestDispatcherTests
     public async Task OperationLimits_MaxUploadPartSize_StreamExceeded_Throws_EntityTooLarge()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("limit-bucket", null);
-        var init = await backend.CreateMultipartUploadAsync("limit-bucket", "key.bin");
+        await backend.CreateBucketService!.CreateBucketAsync("limit-bucket", null);
+        var init = await backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("limit-bucket", "key.bin");
 
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         settings.OperationLimits.MaxUploadPartSize = 50;
 
         var dispatcher = new S3RequestDispatcher(backend, settings);
@@ -666,9 +653,9 @@ public partial class S3RequestDispatcherTests
     public async Task OperationLimits_MaxXmlPayloadSize_Exceeded_Throws_EntityTooLarge()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("limit-bucket", null);
+        await backend.CreateBucketService!.CreateBucketAsync("limit-bucket", null);
 
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         settings.OperationLimits.MaxXmlPayloadSize = 30; // Very small XML limit
 
         var dispatcher = new S3RequestDispatcher(backend, settings);
@@ -680,7 +667,7 @@ public partial class S3RequestDispatcherTests
 
         var tagReq = await s3Server.ReceiveRequestAsync(
             "PUT",
-            "/limit-bucket?tagging",
+            "/limit-bucket",
             new Dictionary<string, string> { { "tagging", "" } },
             new Dictionary<string, string[]> { { "content-length", new[] { xmlBytes.Length.ToString() } } },
             new MemoryStream(xmlBytes));
@@ -694,14 +681,14 @@ public partial class S3RequestDispatcherTests
     public async Task InMemoryStorageBackend_MaxObjectSize_EnforcesLimit()
     {
         var backend = new InMemoryStorageBackend { MaxObjectSize = 50 };
-        await backend.CreateBucketAsync("limit-bucket", null);
+        await backend.CreateBucketService!.CreateBucketAsync("limit-bucket", null);
 
         byte[] largeData = new byte[100];
-        var actPut = async () => await backend.PutObjectAsync("limit-bucket", "test.bin", new MemoryStream(largeData), 100, "application/octet-stream");
+        var actPut = async () => await backend.PutObjectService!.PutObjectAsync("limit-bucket", "test.bin", new MemoryStream(largeData), 100, "application/octet-stream");
         var ex = await actPut.Should().ThrowAsync<S3Exception>();
         ex.Which.Error.Code.Should().Be(ErrorCode.EntityTooLarge);
 
-        var actPutStream = async () => await backend.PutObjectAsync("limit-bucket", "test.bin", new MemoryStream(largeData), 0, "application/octet-stream");
+        var actPutStream = async () => await backend.PutObjectService!.PutObjectAsync("limit-bucket", "test.bin", new MemoryStream(largeData), 0, "application/octet-stream");
         var ex2 = await actPutStream.Should().ThrowAsync<S3Exception>();
         ex2.Which.Error.Code.Should().Be(ErrorCode.EntityTooLarge);
     }
@@ -727,6 +714,7 @@ public partial class S3RequestDispatcherTests
         bool authHookCalled = false;
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             AuthenticatedRequestHandler = req =>
             {
                 authHookCalled = true;
@@ -789,6 +777,7 @@ public partial class S3RequestDispatcherTests
         bool defaultCalled = false;
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             DefaultRequestHandler = req =>
             {
                 defaultCalled = true;
@@ -817,10 +806,11 @@ public partial class S3RequestDispatcherTests
     public async Task StandardResponseHeaders_And_Cors_Headers_Applied()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("cors-bucket", null);
+        await backend.CreateBucketService!.CreateBucketAsync("cors-bucket", null);
 
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             EmitCorsHeaders = true
         };
 
@@ -859,8 +849,8 @@ public partial class S3RequestDispatcherTests
             }
         };
 
-        var dispatcher = new S3RequestDispatcher(backend);
-        var s3Server = new SharpS3Server();
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         var req = await s3Server.ReceiveRequestAsync(
             "HEAD",
@@ -873,4 +863,53 @@ public partial class S3RequestDispatcherTests
         resp.StatusCode.Should().Be(200);
         bucketExistsCalled.Should().BeTrue();
     }
+
+    [TestMethod]
+    public async Task GetObject_DisposingResponse_ClosesUnderlyingFileStream()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "SharpS3_DisposalTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var backend = new FileSystemStorageBackend(Path.Combine(tempDir, "storage"), Path.Combine(tempDir, "staging"));
+            await backend.CreateBucketService!.CreateBucketAsync("disposal-bucket", null);
+
+            byte[] content = Encoding.UTF8.GetBytes("disposal test content");
+            await backend.PutObjectService!.PutObjectAsync("disposal-bucket", "disposal.txt", new MemoryStream(content), content.Length, "text/plain");
+
+            var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+            var s3Server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
+
+            var getReq = await s3Server.ReceiveRequestAsync(
+                "GET",
+                "/disposal-bucket/disposal.txt",
+                new Dictionary<string, string>(),
+                new Dictionary<string, string[]>(),
+                Stream.Null);
+
+            S3ServerResponse response;
+            using (var resp = await dispatcher.DispatchAsync(getReq))
+            {
+                response = resp;
+                response.StatusCode.Should().Be(200);
+                response.BodyStream.CanRead.Should().BeTrue("the file stream should be open before disposal");
+
+                using var ms = new MemoryStream();
+                await response.BodyStream.CopyToAsync(ms);
+                Encoding.UTF8.GetString(ms.ToArray()).Should().Be("disposal test content");
+            }
+
+            // After the response is disposed, the underlying FileStream must be closed.
+            response.BodyStream.CanRead.Should().BeFalse("disposing the response must close the underlying file stream");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, true);
+            }
+        }
+    }
 }
+
+

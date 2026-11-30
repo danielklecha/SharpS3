@@ -308,7 +308,6 @@ namespace SharpS3
         {
             if (req == null) return S3ServerTelemetryNames.SignatureVersionNone;
             if (req.SignatureVersion == S3SignatureVersion.Version4) return S3ServerTelemetryNames.SignatureVersion4;
-            if (req.SignatureVersion == S3SignatureVersion.Version2) return S3ServerTelemetryNames.SignatureVersion2;
             return S3ServerTelemetryNames.SignatureVersionNone;
         }
 

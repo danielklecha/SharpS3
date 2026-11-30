@@ -1,263 +1,165 @@
 namespace SharpS3.Storage;
 
-using System.Collections.Generic;
-using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
-using SharpS3.Models;
-using SharpS3.Protocol;
-
 /// <summary>
 /// Pluggable storage backend interface for S3 operations.
 /// Consumers implement this interface to back S3 with memory, filesystem, databases, or blob stores.
 /// </summary>
+/// <remarks>
+/// Service availability and capability guarantees must remain stable while the backend is in use,
+/// including across requests belonging to the same multipart upload.
+/// </remarks>
 public interface IS3StorageBackend
 {
-    #region Service
+    /// <summary>Gets cross-cutting storage guarantees, or null when none are supported.</summary>
+    IS3StorageCapabilities? StorageCapabilities { get; }
 
-    /// <summary>
-    /// Lists all buckets owned by the authenticated caller.
-    /// </summary>
-    Task<ListAllMyBucketsResult> ListBucketsAsync(IS3Request request, CancellationToken cancellationToken = default);
+    /// <summary>Gets bounded listing operations, or null when only unbounded listing is available.</summary>
+    IS3StorageBackendListingLimits? ListingLimits { get; }
 
-    #endregion
+    /// <summary>Gets version-specific Object Lock operations, or null when unsupported.</summary>
+    IS3ObjectLockBackend? ObjectLock { get; }
 
-    #region Bucket
+    /// <summary>Gets atomic checksum PUT operations, or null when unsupported.</summary>
+    IS3ChecksumPutBackend? ChecksumPut { get; }
 
-    /// <summary>
-    /// Checks if a bucket exists.
-    /// </summary>
-    Task<bool> BucketExistsAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets multipart checksum operations, or null when unsupported.</summary>
+    IS3MultipartChecksumBackend? MultipartChecksums { get; }
 
-    /// <summary>
-    /// Creates a new bucket.
-    /// </summary>
-    Task CreateBucketAsync(string bucket, CreateBucketConfiguration? configuration, CancellationToken cancellationToken = default);
+    /// <summary>Gets multipart creation with persisted object attributes, or null when unsupported.</summary>
+    IS3MultipartUploadOptionsBackend? MultipartUploadOptions { get; }
 
-    /// <summary>
-    /// Deletes an empty bucket.
-    /// </summary>
-    Task DeleteBucketAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets archive restore operations, or null when unsupported.</summary>
+    IS3ObjectRestoreBackend? ObjectRestore { get; }
 
-    /// <summary>
-    /// Retrieves the location constraint (region) of a bucket.
-    /// </summary>
-    Task<LocationConstraint> GetBucketLocationAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the ListBuckets operation, or null when unsupported.</summary>
+    IS3ListBucketsService? ListBucketsService { get; }
 
-    /// <summary>
-    /// Lists objects within a bucket (ListObjects v1 and v2).
-    /// </summary>
-    Task<ListBucketResult> ListObjectsAsync(string bucket, S3Request request, CancellationToken cancellationToken = default);
+    /// <summary>Gets the BucketExists operation, or null when unsupported.</summary>
+    IS3BucketExistsService? BucketExistsService { get; }
 
-    /// <summary>
-    /// Lists object versions and delete markers in a bucket.
-    /// </summary>
-    Task<ListVersionsResult> ListObjectVersionsAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the CreateBucket operation, or null when unsupported.</summary>
+    IS3CreateBucketService? CreateBucketService { get; }
 
-    /// <summary>
-    /// Lists in-progress multipart uploads in a bucket.
-    /// </summary>
-    Task<ListMultipartUploadsResult> ListMultipartUploadsAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the DeleteBucket operation, or null when unsupported.</summary>
+    IS3DeleteBucketService? DeleteBucketService { get; }
 
-    /// <summary>
-    /// Retrieves bucket ACL.
-    /// </summary>
-    Task<AccessControlPolicy> GetBucketAclAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetBucketLocation operation, or null when unsupported.</summary>
+    IS3GetBucketLocationService? GetBucketLocationService { get; }
 
-    /// <summary>
-    /// Sets bucket ACL.
-    /// </summary>
-    Task SetBucketAclAsync(string bucket, AccessControlPolicy acl, CancellationToken cancellationToken = default);
+    /// <summary>Gets the ListObjects operation, or null when unsupported.</summary>
+    IS3ListObjectsService? ListObjectsService { get; }
 
-    /// <summary>
-    /// Deletes bucket ACL.
-    /// </summary>
-    Task DeleteBucketAclAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the ListObjectVersions operation, or null when unsupported.</summary>
+    IS3ListObjectVersionsService? ListObjectVersionsService { get; }
 
-    /// <summary>
-    /// Retrieves bucket tags.
-    /// </summary>
-    Task<Tagging> GetBucketTagsAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the ListMultipartUploads operation, or null when unsupported.</summary>
+    IS3ListMultipartUploadsService? ListMultipartUploadsService { get; }
 
-    /// <summary>
-    /// Sets bucket tags.
-    /// </summary>
-    Task SetBucketTagsAsync(string bucket, Tagging tags, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetBucketAcl operation, or null when unsupported.</summary>
+    IS3GetBucketAclService? GetBucketAclService { get; }
 
-    /// <summary>
-    /// Deletes bucket tags.
-    /// </summary>
-    Task DeleteBucketTagsAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the SetBucketAcl operation, or null when unsupported.</summary>
+    IS3SetBucketAclService? SetBucketAclService { get; }
 
-    /// <summary>
-    /// Retrieves bucket versioning configuration.
-    /// </summary>
-    Task<VersioningConfiguration> GetBucketVersioningAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the DeleteBucketAcl operation, or null when unsupported.</summary>
+    IS3DeleteBucketAclService? DeleteBucketAclService { get; }
 
-    /// <summary>
-    /// Sets bucket versioning configuration.
-    /// </summary>
-    Task SetBucketVersioningAsync(string bucket, VersioningConfiguration configuration, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetBucketTags operation, or null when unsupported.</summary>
+    IS3GetBucketTagsService? GetBucketTagsService { get; }
 
-    /// <summary>
-    /// Retrieves bucket website configuration.
-    /// </summary>
-    Task<WebsiteConfiguration> GetBucketWebsiteAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the SetBucketTags operation, or null when unsupported.</summary>
+    IS3SetBucketTagsService? SetBucketTagsService { get; }
 
-    /// <summary>
-    /// Sets bucket website configuration.
-    /// </summary>
-    Task SetBucketWebsiteAsync(string bucket, WebsiteConfiguration configuration, CancellationToken cancellationToken = default);
+    /// <summary>Gets the DeleteBucketTags operation, or null when unsupported.</summary>
+    IS3DeleteBucketTagsService? DeleteBucketTagsService { get; }
 
-    /// <summary>
-    /// Deletes bucket website configuration.
-    /// </summary>
-    Task DeleteBucketWebsiteAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetBucketVersioning operation, or null when unsupported.</summary>
+    IS3GetBucketVersioningService? GetBucketVersioningService { get; }
 
-    /// <summary>
-    /// Retrieves bucket logging status.
-    /// </summary>
-    Task<BucketLoggingStatus> GetBucketLoggingAsync(string bucket, CancellationToken cancellationToken = default);
+    /// <summary>Gets the SetBucketVersioning operation, or null when unsupported.</summary>
+    IS3SetBucketVersioningService? SetBucketVersioningService { get; }
 
-    /// <summary>
-    /// Sets bucket logging status.
-    /// </summary>
-    Task SetBucketLoggingAsync(string bucket, BucketLoggingStatus logging, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetBucketWebsite operation, or null when unsupported.</summary>
+    IS3GetBucketWebsiteService? GetBucketWebsiteService { get; }
 
-    #endregion
+    /// <summary>Gets the SetBucketWebsite operation, or null when unsupported.</summary>
+    IS3SetBucketWebsiteService? SetBucketWebsiteService { get; }
 
-    #region Object
+    /// <summary>Gets the DeleteBucketWebsite operation, or null when unsupported.</summary>
+    IS3DeleteBucketWebsiteService? DeleteBucketWebsiteService { get; }
 
-    /// <summary>
-    /// Retrieves object metadata (HeadObject).
-    /// Returns null if the object does not exist.
-    /// </summary>
-    Task<ObjectMetadata?> GetObjectMetadataAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetBucketLogging operation, or null when unsupported.</summary>
+    IS3GetBucketLoggingService? GetBucketLoggingService { get; }
 
-    /// <summary>
-    /// Retrieves an object or byte range payload (GetObject).
-    /// </summary>
-    Task<S3ObjectPayload> GetObjectAsync(string bucket, string key, long? rangeStart = null, long? rangeEnd = null, CancellationToken cancellationToken = default);
+    /// <summary>Gets the SetBucketLogging operation, or null when unsupported.</summary>
+    IS3SetBucketLoggingService? SetBucketLoggingService { get; }
 
-    /// <summary>
-    /// Stores an object payload (PutObject).
-    /// Returns the ETag of the stored object.
-    /// </summary>
-    Task<string> PutObjectAsync(string bucket, string key, Stream data, long contentLength, string? contentType, Dictionary<string, string>? metadata = null, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetObjectMetadata operation, or null when unsupported.</summary>
+    IS3GetObjectMetadataService? GetObjectMetadataService { get; }
 
-    /// <summary>
-    /// Deletes an object.
-    /// </summary>
-    Task DeleteObjectAsync(string bucket, string key, string? versionId = null, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetObject operation, or null when unsupported.</summary>
+    IS3GetObjectService? GetObjectService { get; }
 
-    /// <summary>
-    /// Deletes multiple objects in a single batch operation.
-    /// </summary>
-    Task<DeleteResult> DeleteMultipleObjectsAsync(string bucket, DeleteMultiple request, CancellationToken cancellationToken = default);
+    /// <summary>Gets the PutObject operation, or null when unsupported.</summary>
+    IS3PutObjectService? PutObjectService { get; }
 
-    /// <summary>
-    /// Performs a server-side copy of an object.
-    /// </summary>
-    Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, CancellationToken cancellationToken = default);
+    /// <summary>Gets the DeleteObject operation, or null when unsupported.</summary>
+    IS3DeleteObjectService? DeleteObjectService { get; }
 
-    /// <summary>
-    /// Performs a server-side copy of an object, optionally replacing user metadata.
-    /// </summary>
-    Task<CopyObjectResult> CopyObjectAsync(string srcBucket, string srcKey, string destBucket, string destKey, Dictionary<string, string>? metadata, CancellationToken cancellationToken = default);
+    /// <summary>Gets the DeleteMultipleObjects operation, or null when unsupported.</summary>
+    IS3DeleteMultipleObjectsService? DeleteMultipleObjectsService { get; }
 
-    #endregion
+    /// <summary>Gets the CopyObject operation, or null when unsupported.</summary>
+    IS3CopyObjectService? CopyObjectService { get; }
 
-    #region Multipart-Uploads
+    /// <summary>Gets the CopyObjectWithMetadata operation, or null when unsupported.</summary>
+    IS3CopyObjectWithMetadataService? CopyObjectWithMetadataService { get; }
 
-    /// <summary>
-    /// Initiates a multipart upload session.
-    /// </summary>
-    Task<InitiateMultipartUploadResult> CreateMultipartUploadAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    /// <summary>Gets the CreateMultipartUpload operation, or null when unsupported.</summary>
+    IS3CreateMultipartUploadService? CreateMultipartUploadService { get; }
 
-    /// <summary>
-    /// Uploads an individual part in a multipart upload session.
-    /// Returns the ETag of the uploaded part.
-    /// </summary>
-    Task<string> UploadPartAsync(string bucket, string key, string uploadId, int partNumber, Stream data, long contentLength, CancellationToken cancellationToken = default);
+    /// <summary>Gets the UploadPart operation, or null when unsupported.</summary>
+    IS3UploadPartService? UploadPartService { get; }
 
-    /// <summary>
-    /// Completes a multipart upload by assembling previously uploaded parts.
-    /// </summary>
-    Task<CompleteMultipartUploadResult> CompleteMultipartUploadAsync(string bucket, string key, string uploadId, CompleteMultipartUpload parts, CancellationToken cancellationToken = default);
+    /// <summary>Gets the CompleteMultipartUpload operation, or null when unsupported.</summary>
+    IS3CompleteMultipartUploadService? CompleteMultipartUploadService { get; }
 
-    /// <summary>
-    /// Aborts an in-progress multipart upload and releases uploaded part data.
-    /// </summary>
-    Task AbortMultipartUploadAsync(string bucket, string key, string uploadId, CancellationToken cancellationToken = default);
+    /// <summary>Gets the AbortMultipartUpload operation, or null when unsupported.</summary>
+    IS3AbortMultipartUploadService? AbortMultipartUploadService { get; }
 
-    /// <summary>
-    /// Lists uploaded parts for an in-progress multipart upload.
-    /// </summary>
-    Task<ListPartsResult> ListPartsAsync(string bucket, string key, string uploadId, CancellationToken cancellationToken = default);
+    /// <summary>Gets the ListParts operation, or null when unsupported.</summary>
+    IS3ListPartsService? ListPartsService { get; }
 
-    /// <summary>
-    /// Uploads a part by copying data from an existing object.
-    /// </summary>
-    Task<CopyPartResult> UploadPartCopyAsync(string srcBucket, string srcKey, string destBucket, string destKey, string uploadId, int partNumber, long? rangeStart = null, long? rangeEnd = null, CancellationToken cancellationToken = default);
+    /// <summary>Gets the UploadPartCopy operation, or null when unsupported.</summary>
+    IS3UploadPartCopyService? UploadPartCopyService { get; }
 
-    #endregion
+    /// <summary>Gets the GetObjectTags operation, or null when unsupported.</summary>
+    IS3GetObjectTagsService? GetObjectTagsService { get; }
 
-    #region Metadata-and-Locking
+    /// <summary>Gets the SetObjectTags operation, or null when unsupported.</summary>
+    IS3SetObjectTagsService? SetObjectTagsService { get; }
 
-    /// <summary>
-    /// Retrieves object tags.
-    /// </summary>
-    Task<Tagging> GetObjectTagsAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    /// <summary>Gets the DeleteObjectTags operation, or null when unsupported.</summary>
+    IS3DeleteObjectTagsService? DeleteObjectTagsService { get; }
 
-    /// <summary>
-    /// Sets object tags.
-    /// </summary>
-    Task SetObjectTagsAsync(string bucket, string key, Tagging tags, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetLegalHold operation, or null when unsupported.</summary>
+    IS3GetLegalHoldService? GetLegalHoldService { get; }
 
-    /// <summary>
-    /// Deletes object tags.
-    /// </summary>
-    Task DeleteObjectTagsAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    /// <summary>Gets the SetLegalHold operation, or null when unsupported.</summary>
+    IS3SetLegalHoldService? SetLegalHoldService { get; }
 
-    /// <summary>
-    /// Retrieves legal hold status.
-    /// </summary>
-    Task<LegalHold> GetLegalHoldAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetRetention operation, or null when unsupported.</summary>
+    IS3GetRetentionService? GetRetentionService { get; }
 
-    /// <summary>
-    /// Sets legal hold status.
-    /// </summary>
-    Task SetLegalHoldAsync(string bucket, string key, LegalHold legalHold, CancellationToken cancellationToken = default);
+    /// <summary>Gets the SetRetention operation, or null when unsupported.</summary>
+    IS3SetRetentionService? SetRetentionService { get; }
 
-    /// <summary>
-    /// Retrieves retention settings.
-    /// </summary>
-    Task<Retention> GetRetentionAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    /// <summary>Gets the GetObjectAcl operation, or null when unsupported.</summary>
+    IS3GetObjectAclService? GetObjectAclService { get; }
 
-    /// <summary>
-    /// Sets retention settings.
-    /// </summary>
-    Task SetRetentionAsync(string bucket, string key, Retention retention, CancellationToken cancellationToken = default);
+    /// <summary>Gets the SetObjectAcl operation, or null when unsupported.</summary>
+    IS3SetObjectAclService? SetObjectAclService { get; }
 
-    /// <summary>
-    /// Retrieves object ACL.
-    /// </summary>
-    Task<AccessControlPolicy> GetObjectAclAsync(string bucket, string key, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Sets object ACL.
-    /// </summary>
-    Task SetObjectAclAsync(string bucket, string key, AccessControlPolicy acl, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Deletes object ACL.
-    /// </summary>
-    Task DeleteObjectAclAsync(string bucket, string key, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Restores an archived object.
-    /// </summary>
-    Task<RestoreObjectResult> RestoreObjectAsync(string bucket, string key, RestoreRequest request, CancellationToken cancellationToken = default);
-
-    #endregion
+    /// <summary>Gets the DeleteObjectAcl operation, or null when unsupported.</summary>
+    IS3DeleteObjectAclService? DeleteObjectAclService { get; }
 }

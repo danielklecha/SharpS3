@@ -8,64 +8,76 @@
 
 * **Zero Disk I/O:** Operates entirely within memory, ensuring rapid test execution.
 * **Thread-Safe:** Uses thread-safe collections (`ConcurrentDictionary`) to support concurrent client requests and parallel test runners.
-* **Complete S3 API Support:** Implements the entire `IS3StorageBackend` contract, including:
+* **Full `IS3StorageBackend` Contract:** Implements the contract's supported operations, including:
   * Bucket creation, deletion, existence checks, tagging, versioning, website, and ACLs.
   * Object reading, streaming, writing, byte ranges, copying, and batch deletions.
   * Full multipart upload workflow (initiation, part uploading, completion, and abort).
-  * Object tagging, legal holds, and retention policies.
+  * Object tagging and version-specific legal holds and fixed retention.
 * **No Cleanup Required:** When the test process ends or the backend is disposed, all allocated data is instantly garbage-collected with no leftover temporary files on disk.
+* **Bounded Memory:** `MaxObjectSize` caps a single object or part and `MaxTotalBytes` caps all stored versions and
+  pending parts; writes beyond the cap fail with `ServiceUnavailable`. Completing a multipart upload briefly holds both
+  the parts and the assembled object. Stored ACLs and tags are copied on read and write, so callers cannot change
+  stored state through shared instances.
+
+The in-memory backend supports bucket versioning and Object Lock. Server-side encryption, object restore, and `SelectObjectContent`
+are not implemented; requests that require unsupported encryption or restore behavior fail rather than reporting
+success. Listing versions, multipart uploads, and upload parts supports S3 markers and page-size limits.
+Deleting a versioned object makes its delete marker current; suspending versioning preserves existing versioned
+history while subsequent writes and deletes replace the null version.
+
+### Object Lock
+
+Enable Object Lock when creating a bucket with `x-amz-bucket-object-lock-enabled: true`, or set its
+`?object-lock` configuration. This enables versioning, which cannot subsequently be suspended. Bucket defaults
+and explicit legal-hold and fixed-retention headers apply to new PUT, copy, and multipart versions. Legal holds
+and unexpired governance or compliance retention prevent deletion of the protected version; a delete without a
+version ID can still create a delete marker. Retention can be extended but active retention cannot be shortened,
+and active compliance retention cannot be changed to governance. Governance bypass and event holds are rejected.
+
+This backend is ephemeral: process exit loses both data and lock state. It is not a compliance-grade WORM store.
+SharpS3 uses its existing ACL authorization rather than AWS's separate Object Lock IAM permissions; a principal
+with object write access can change legal holds. Protect these operations with application-level authorization.
+The server does not enforce S3's Object Lock upload-checksum requirement. Supplied `Content-MD5` and supported
+SDK checksums on PUT and upload-part requests are verified before the backend write. See
+[Authentication](../Server/Authentication.md) for supported algorithms and multipart limitations.
+Verified PUT checksums are stored per version, preserved on copy, and returned on GET/HEAD when checksum mode is
+enabled. Multipart uploads initiated with a checksum algorithm retain part checksums and validate supplied
+part and completion checksums. CRC32 and CRC32C support full-object and composite checksums, CRC64NVME
+supports full-object, and SHA1 and SHA256 support composite checksums. Composite part numbers must start at 1
+and be consecutive. Part-copy and list-parts return part checksums; copying a completed composite object
+recalculates a full-object checksum. Uploads initiated without an algorithm do not retain part checksums
+and reject completion checksum fields.
 
 ---
 
-## 2. Using in Unit & Integration Tests
+## 2. Using the Backend
 
-Here is an example showing how to initialize `InMemoryStorageBackend` alongside `SharpS3Server` and `SharpS3Client` in an xUnit test:
+Initialize the backend, create a bucket, and store or retrieve objects directly:
 
 ```csharp
-using System;
-using System.IO;
 using System.Text;
-using System.Threading.Tasks;
-using Xunit;
-using SharpS3;
-using SharpS3.Dispatch;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 
-public class S3IntegrationTests
-{
-    [Fact]
-    public async Task PutAndGetObject_InMemoryBackend_Success()
-    {
-        // 1. Initialize in-memory storage backend
-        var backend = new InMemoryStorageBackend();
-        var server = new SharpS3Server();
-        var dispatcher = new S3RequestDispatcher(backend);
+IS3StorageBackend backend = new InMemoryStorageBackend();
 
-        // 2. Create bucket in backend
-        await backend.CreateBucketAsync("test-bucket", null);
+await backend.CreateBucketService!.CreateBucketAsync("test-bucket", null);
 
-        // 3. Put an object directly or via dispatcher
-        byte[] payload = Encoding.UTF8.GetBytes("Hello In-Memory S3!");
-        using var stream = new MemoryStream(payload);
-        
-        string etag = await backend.PutObjectAsync(
-            "test-bucket",
-            "notes/sample.txt",
-            stream,
-            payload.Length,
-            "text/plain");
+byte[] payload = Encoding.UTF8.GetBytes("Hello In-Memory S3!");
+using var uploadStream = new MemoryStream(payload);
 
-        Assert.NotNull(etag);
+await backend.PutObjectService!.PutObjectAsync(
+    "test-bucket",
+    "notes/sample.txt",
+    uploadStream,
+    payload.Length,
+    "text/plain");
 
-        // 4. Read object back
-        var result = await backend.GetObjectAsync("test-bucket", "notes/sample.txt");
-        using var reader = new StreamReader(result.DataStream);
-        string content = await reader.ReadToEndAsync();
+using S3ObjectPayload result =
+    await backend.GetObjectService!.GetObjectAsync("test-bucket", "notes/sample.txt");
 
-        Assert.Equal("Hello In-Memory S3!", content);
-        Assert.Equal("text/plain", result.ContentType);
-    }
-}
+using var reader = new StreamReader(result.Stream);
+string content = await reader.ReadToEndAsync();
 ```
 
 ---

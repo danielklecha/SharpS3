@@ -127,34 +127,44 @@ public abstract class SharpS3IntegrationTestBase
 
     protected static HttpResponseMessage ToHttpResponseMessage(S3ServerResponse serverResponse)
     {
-        var httpResponse = new HttpResponseMessage((HttpStatusCode)serverResponse.StatusCode);
+        try
+        {
+            var httpResponse = new HttpResponseMessage((HttpStatusCode)serverResponse.StatusCode);
 
-        if (serverResponse.BodyStream != Stream.Null)
-        {
-            var ms = new MemoryStream();
-            serverResponse.BodyStream.CopyTo(ms);
-            ms.Position = 0;
-            httpResponse.Content = new StreamContent(ms);
-        }
-        else
-        {
-            httpResponse.Content = new ByteArrayContent(Array.Empty<byte>());
-        }
-
-        if (!string.IsNullOrEmpty(serverResponse.ContentType))
-        {
-            httpResponse.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(serverResponse.ContentType);
-        }
-
-        foreach (var (key, value) in serverResponse.Headers)
-        {
-            if (!httpResponse.Headers.TryAddWithoutValidation(key, value))
+            if (serverResponse.BodyStream != Stream.Null)
             {
-                httpResponse.Content.Headers.TryAddWithoutValidation(key, value);
+                var ms = new MemoryStream();
+                serverResponse.BodyStream.CopyTo(ms);
+                ms.Position = 0;
+                httpResponse.Content = new StreamContent(ms);
             }
-        }
+            else
+            {
+                httpResponse.Content = new ByteArrayContent(Array.Empty<byte>());
+            }
 
-        return httpResponse;
+            if (!string.IsNullOrEmpty(serverResponse.ContentType))
+            {
+                httpResponse.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(serverResponse.ContentType);
+            }
+
+            foreach (var (key, value) in serverResponse.Headers)
+            {
+                if (!httpResponse.Headers.TryAddWithoutValidation(key, value))
+                {
+                    httpResponse.Content.Headers.TryAddWithoutValidation(key, value);
+                }
+            }
+
+            return httpResponse;
+        }
+        finally
+        {
+            // Disposal guarantee: release the server response (and any underlying file stream) once the
+            // body has been buffered into the HttpResponseMessage. The copied MemoryStream is independent
+            // of the original stream's lifetime.
+            serverResponse.Dispose();
+        }
     }
 
     private static Dictionary<string, string> ParseQuery(string query)

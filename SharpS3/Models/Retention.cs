@@ -18,6 +18,14 @@ namespace SharpS3.Models
         [XmlElement(ElementName = "Mode")]
         public RetentionModeEnum Mode { get; set; } = RetentionModeEnum.None;
 
+        /// <summary>Event hold is not supported by the built-in backends.</summary>
+        [XmlElement(ElementName = "EventHold")]
+        public string? EventHold { get; set; }
+
+        /// <summary>Event hold duration is not supported by the built-in backends.</summary>
+        [XmlElement(ElementName = "EventHoldDuration")]
+        public EventHoldDuration? EventHoldDuration { get; set; }
+
         /// <summary>
         /// Date upon which the resource shall no longer be retained.
         /// </summary>
@@ -27,7 +35,9 @@ namespace SharpS3.Models
             get => _RetainUntilDate;
             set
             {
-                if (value != null) _RetainUntilDate = DateTime.SpecifyKind(value.Value, DateTimeKind.Utc);
+                if (value != null) _RetainUntilDate = value.Value.Kind == DateTimeKind.Local
+                    ? value.Value.ToUniversalTime()
+                    : DateTime.SpecifyKind(value.Value, DateTimeKind.Utc);
                 else _RetainUntilDate = null;
             }
         }

@@ -125,6 +125,21 @@ public class SubStreamTests
         read.Should().Be(0);
     }
 
+#if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
+    [TestMethod]
+    public async Task SubStream_MemoryReadAsync_ReadsSliceAndStopsAtEnd()
+    {
+        using var inner = new MemoryStream(new byte[] { 10, 11, 12, 13 });
+        using var sub = new SubStream(inner, offset: 1, length: 2);
+        Memory<byte> buffer = new byte[4];
+
+        (await sub.ReadAsync(buffer)).Should().Be(2);
+        buffer.ToArray()[0].Should().Be(11);
+        buffer.ToArray()[1].Should().Be(12);
+        (await sub.ReadAsync(buffer)).Should().Be(0);
+    }
+#endif
+
     [TestMethod]
     public void SubStream_Constructor_NullBaseStream_ThrowsArgumentNullException()
     {

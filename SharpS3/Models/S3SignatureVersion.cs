@@ -13,12 +13,7 @@ public enum S3SignatureVersion
     [EnumMember(Value = "Unknown")]
     Unknown,
     /// <summary>
-    /// Version2.
-    /// </summary>
-    [EnumMember(Value = "Version2")]
-    Version2,
-    /// <summary>
-    /// Version4.
+    /// Version4 (AWS Signature Version 4).
     /// </summary>
     [EnumMember(Value = "Version4")]
     Version4

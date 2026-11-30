@@ -18,6 +18,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SharpS3;
 using SharpS3.Dispatch;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 using SharpS3.Extensions;
 
 [TestClass]
@@ -29,31 +30,28 @@ public class AwsSdkCompatibilityTests
     [TestInitialize]
     public void Setup()
     {
-        var settings = new SharpS3Settings
-        {
-            EnableSignatures = false // Allows AWS SDK requests freely in this suite
-        };
-        var server = new SharpS3Server(settings);
-        var dispatcher = new S3RequestDispatcher(_Backend);
-        var handler = new SharpS3TestHttpHandler(server, dispatcher);
-        var httpClient = new HttpClient(handler);
-
-        var config = new AmazonS3Config
-        {
-            ServiceURL = "http://localhost:8000",
-            ForcePathStyle = true,
-            UseHttp = true,
-            AuthenticationRegion = "us-east-1",
-            HttpClientFactory = new TestHttpClientFactory(httpClient)
-        };
-
-        _Client = new AmazonS3Client("mock-access-key", "mock-secret-key", config);
+        _Client = CreateClient(TestSharpS3Settings.Unsigned());
     }
 
     [TestCleanup]
     public void Teardown()
     {
         _Client?.Dispose();
+    }
+
+    [TestMethod]
+    public async Task AwsSdk_CanPutObjectWithChecksum()
+    {
+        await _Client!.PutBucketAsync(new PutBucketRequest { BucketName = "checksum-sdk-bucket" });
+        var response = await _Client.PutObjectAsync(new PutObjectRequest
+        {
+            BucketName = "checksum-sdk-bucket",
+            Key = "object",
+            InputStream = new MemoryStream(Encoding.ASCII.GetBytes("123456789")),
+            ChecksumAlgorithm = ChecksumAlgorithm.CRC32
+        });
+        response.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+        response.ChecksumCRC32.Should().Be("y/Q5Jg==");
     }
 
     [TestMethod]
@@ -77,6 +75,75 @@ public class AwsSdkCompatibilityTests
             BucketName = "sdk-test-bucket"
         });
         delResp.HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
+    }
+
+    [TestMethod]
+    public async Task AwsSdk_Can_Authenticate_SigV4_Requests()
+    {
+        var settings = new SharpS3Settings();
+        settings.Credentials["mock-access-key"] = "mock-secret-key";
+        using var signedClient = CreateClient(settings);
+
+        var listResponse = await signedClient.ListBucketsAsync();
+        listResponse.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+
+        var putBucketResponse = await signedClient.PutBucketAsync(new PutBucketRequest
+        {
+            BucketName = "signed-sdk-bucket"
+        });
+        putBucketResponse.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+
+        byte[] content = Encoding.UTF8.GetBytes("Signed AWS SDK request");
+        using var stream = new MemoryStream(content);
+        var putObjectResponse = await signedClient.PutObjectAsync(new PutObjectRequest
+        {
+            BucketName = "signed-sdk-bucket",
+            Key = "signed.txt",
+            InputStream = stream,
+            ContentType = "text/plain"
+        });
+        putObjectResponse.HttpStatusCode.Should().Be(HttpStatusCode.OK);
+
+        using var getObjectResponse = await signedClient.GetObjectAsync("signed-sdk-bucket", "signed.txt");
+        using var reader = new StreamReader(getObjectResponse.ResponseStream);
+        (await reader.ReadToEndAsync()).Should().Be("Signed AWS SDK request");
+    }
+
+    [TestMethod]
+    public async Task AwsSdk_ObjectLockProtectsSpecificVersionUntilLegalHoldIsRemoved()
+    {
+        var settings = new SharpS3Settings();
+        settings.Credentials["mock-access-key"] = "mock-secret-key";
+        using var client = CreateClient(settings);
+        await client.PutBucketAsync(new PutBucketRequest
+        {
+            BucketName = "sdk-object-lock",
+            ObjectLockEnabledForBucket = true
+        });
+        var put = await client.PutObjectAsync(new PutObjectRequest
+        {
+            BucketName = "sdk-object-lock",
+            Key = "item",
+            InputStream = new MemoryStream(Encoding.UTF8.GetBytes("protected")),
+            ObjectLockLegalHoldStatus = ObjectLockLegalHoldStatus.On
+        });
+        put.VersionId.Should().NotBeNullOrEmpty();
+        var head = await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
+        {
+            BucketName = "sdk-object-lock", Key = "item", VersionId = put.VersionId
+        });
+        head.ObjectLockLegalHoldStatus.Should().Be(ObjectLockLegalHoldStatus.On);
+        var delete = () => client.DeleteObjectAsync(new DeleteObjectRequest
+        {
+            BucketName = "sdk-object-lock", Key = "item", VersionId = put.VersionId
+        });
+        (await delete.Should().ThrowAsync<AmazonS3Exception>()).Which.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        await client.PutObjectLegalHoldAsync(new PutObjectLegalHoldRequest
+        {
+            BucketName = "sdk-object-lock", Key = "item", VersionId = put.VersionId,
+            LegalHold = new ObjectLockLegalHold { Status = ObjectLockLegalHoldStatus.Off }
+        });
+        (await delete()).HttpStatusCode.Should().Be(HttpStatusCode.NoContent);
     }
 
     [TestMethod]
@@ -174,7 +241,7 @@ public class AwsSdkCompatibilityTests
         string uploadId = initResp.UploadId;
 
         // 2. Upload Parts
-        byte[] chunk1 = Encoding.UTF8.GetBytes("AWS_SDK_PART_1_CONTENT_");
+        byte[] chunk1 = Encoding.UTF8.GetBytes(new string('A', 5 * 1024 * 1024));
         using var s1 = new MemoryStream(chunk1);
         var up1 = await _Client.UploadPartAsync(new UploadPartRequest
         {
@@ -214,7 +281,9 @@ public class AwsSdkCompatibilityTests
         using var getResp = await _Client.GetObjectAsync("mp-sdk-bucket", "large-sdk-file.bin");
         using var reader = new StreamReader(getResp.ResponseStream);
         string assembled = await reader.ReadToEndAsync();
-        assembled.Should().Be("AWS_SDK_PART_1_CONTENT_AWS_SDK_PART_2_CONTENT!");
+        assembled.Should().StartWith(new string('A', 1024));
+        assembled.Should().EndWith("AWS_SDK_PART_2_CONTENT!");
+        assembled.Length.Should().Be(chunk1.Length + chunk2.Length);
     }
 
     [TestMethod]
@@ -246,4 +315,23 @@ public class AwsSdkCompatibilityTests
         delResp.HttpStatusCode.Should().Be(HttpStatusCode.OK);
         delResp.DeletedObjects.Count.Should().Be(2);
     }
+
+    private IAmazonS3 CreateClient(SharpS3Settings settings)
+    {
+        var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(_Backend, settings);
+        var handler = new SharpS3TestHttpHandler(server, dispatcher);
+        var httpClient = new HttpClient(handler);
+        var config = new AmazonS3Config
+        {
+            ServiceURL = "http://localhost:8000",
+            ForcePathStyle = true,
+            UseHttp = true,
+            AuthenticationRegion = "us-east-1",
+            HttpClientFactory = new TestHttpClientFactory(httpClient)
+        };
+
+        return new AmazonS3Client("mock-access-key", "mock-secret-key", config);
+    }
 }
+

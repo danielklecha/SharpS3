@@ -14,6 +14,7 @@ using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 
 [TestClass]
 public class TelemetryDeepTests
@@ -191,7 +192,7 @@ public class TelemetryDeepTests
         req.Key = "my-key";
         req.UploadId = "u123";
         req.PartNumber = 1;
-        req.SignatureVersion = S3SignatureVersion.Version2;
+        req.SignatureVersion = S3SignatureVersion.Unknown;
 
         reqTel.Describe(req);
         reqTel.Describe(null!); // Null safety check
@@ -217,9 +218,9 @@ public class TelemetryDeepTests
         rV4.SignatureVersion = S3SignatureVersion.Version4;
         RequestTelemetry.SignatureVersionOf(rV4).Should().Be(S3ServerTelemetryNames.SignatureVersion4);
 
-        var rV2 = new S3Request("GET", "/", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
-        rV2.SignatureVersion = S3SignatureVersion.Version2;
-        RequestTelemetry.SignatureVersionOf(rV2).Should().Be(S3ServerTelemetryNames.SignatureVersion2);
+        var rUnknown = new S3Request("GET", "/", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
+        rUnknown.SignatureVersion = S3SignatureVersion.Unknown;
+        RequestTelemetry.SignatureVersionOf(rUnknown).Should().Be(S3ServerTelemetryNames.SignatureVersionNone);
 
         var rUnk = new S3Request("GET", "/", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
         rUnk.SignatureVersion = S3SignatureVersion.Unknown;
@@ -487,12 +488,13 @@ public class TelemetryDeepTests
     public async Task RequestTelemetry_Current_FlowsToPreAndPostHandlers()
     {
         var memBackend = new InMemoryStorageBackend();
-        await memBackend.CreateBucketAsync("telemetry-bucket", null);
+        await memBackend.CreateBucketService!.CreateBucketAsync("telemetry-bucket", null);
         RequestTelemetry? observedInPre = null;
         RequestTelemetry? observedInPost = null;
 
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             PreRequestHandler = req =>
             {
                 observedInPre = RequestTelemetry.Current;
@@ -568,3 +570,4 @@ public class TelemetryDeepTests
 
     #endregion
 }
+

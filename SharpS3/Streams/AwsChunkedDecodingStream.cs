@@ -28,16 +28,20 @@ public class AwsChunkedDecodingStream : Stream
     private readonly byte[] _readBuffer = new byte[8192];
     private int _readBufferPos;
     private int _readBufferCount;
+    private bool _RequireTrailerSignature;
 
     /// <summary>
     /// Collected trailer headers, if any.
     /// </summary>
     public SortedDictionary<string, string> Trailers { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    internal bool HasFinalChunk { get; private set; }
+
     /// <summary>
-    /// Default maximum chunk size allowed to be buffered into memory (64 MB).
+    /// Default maximum chunk size allowed to be buffered into memory (8 MB).
+    /// Reduced from 64 MB to limit memory pressure under concurrent chunked requests.
     /// </summary>
-    public const long DefaultMaxChunkSize = 64 * 1024 * 1024;
+    public const long DefaultMaxChunkSize = 8 * 1024 * 1024;
 
     /// <summary>
     /// Default maximum length for a chunk header or trailer line (8 KB).
@@ -114,7 +118,16 @@ public class AwsChunkedDecodingStream : Stream
     /// </summary>
     public void AttachSigner(AwsChunkSigner signer)
     {
+        AttachSigner(signer, requireTrailerSignature: false);
+    }
+
+    /// <summary>
+    /// Attaches or updates the SigV4 chunk signer and configures trailer signature validation.
+    /// </summary>
+    public void AttachSigner(AwsChunkSigner signer, bool requireTrailerSignature)
+    {
         _Signer = signer ?? throw new ArgumentNullException(nameof(signer));
+        _RequireTrailerSignature = requireTrailerSignature;
     }
 
     /// <summary>
@@ -441,8 +454,7 @@ public class AwsChunkedDecodingStream : Stream
         string headerLine = await ReadLineAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrEmpty(headerLine))
         {
-            _EndOfStream = true;
-            return;
+            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The signed chunk stream is missing its final chunk."));
         }
 
         long chunkSize = ParseChunkSize(headerLine);
@@ -450,26 +462,11 @@ public class AwsChunkedDecodingStream : Stream
 
         if (chunkSize == 0)
         {
-            // Validate final 0-length chunk
-            if (!string.IsNullOrEmpty(signature))
-            {
-                bool validFinal = _Signer!.ValidateChunk(Array.Empty<byte>(), signature!);
-                if (!validFinal)
-                {
-                    throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature for final chunk."));
-                }
-            }
+            ValidateChunkSignature(Array.Empty<byte>(), signature, "final chunk");
 
             // Consume trailers
             string? trailerSig = await ReadTrailersAsync(cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(trailerSig))
-            {
-                bool validTrailer = _Signer!.ValidateTrailer(Trailers, trailerSig!);
-                if (!validTrailer)
-                {
-                    throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The trailer signature does not match the computed trailer signature."));
-                }
-            }
+            ValidateTrailerSignature(trailerSig);
 
             _EndOfStream = true;
             return;
@@ -480,7 +477,7 @@ public class AwsChunkedDecodingStream : Stream
 #else
         if (chunkSize > 0x7FFFFFC7) // Array.MaxLength
 #endif
-            throw new InvalidDataException($"Chunk size {chunkSize} exceeds supported in-memory buffer limit.");
+            throw AwsChunkedErrors.Malformed($"Chunk size {chunkSize} exceeds supported in-memory buffer limit.");
 
         // Buffer the chunk data for verification
         byte[] chunkData = new byte[(int)chunkSize];
@@ -490,7 +487,7 @@ public class AwsChunkedDecodingStream : Stream
             int n = await ReadInnerBytesAsync(chunkData, totalRead, (int)chunkSize - totalRead, cancellationToken).ConfigureAwait(false);
             if (n <= 0)
             {
-                throw new EndOfStreamException($"Premature end of stream while reading chunk data (expected {chunkSize}, got {totalRead}).");
+                throw AwsChunkedErrors.Truncated($"Premature end of stream while reading chunk data (expected {chunkSize}, got {totalRead}).");
             }
             totalRead += n;
         }
@@ -498,15 +495,7 @@ public class AwsChunkedDecodingStream : Stream
         // Consume trailing CRLF
         await ConsumeCrLfAsync(cancellationToken).ConfigureAwait(false);
 
-        // Verify chunk signature
-        if (!string.IsNullOrEmpty(signature))
-        {
-            bool valid = _Signer!.ValidateChunk(chunkData, signature!);
-            if (!valid)
-            {
-                throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature."));
-            }
-        }
+        ValidateChunkSignature(chunkData, signature, "chunk");
 
         _CurrentChunkBuffer = chunkData;
         _CurrentChunkOffset = 0;
@@ -520,12 +509,12 @@ public class AwsChunkedDecodingStream : Stream
 
         if (!long.TryParse(hexSize, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long chunkSize) || chunkSize < 0)
         {
-            throw new InvalidDataException($"Invalid aws-chunked size header: '{headerLine}'");
+            throw AwsChunkedErrors.Malformed($"Invalid aws-chunked size header: '{headerLine}'");
         }
 
         if (chunkSize > MaxChunkSize)
         {
-            throw new InvalidDataException($"Chunk size {chunkSize} exceeds maximum allowed limit of {MaxChunkSize} bytes.");
+            throw AwsChunkedErrors.Malformed($"Chunk size {chunkSize} exceeds maximum allowed limit of {MaxChunkSize} bytes.");
         }
 
         return chunkSize;
@@ -554,7 +543,7 @@ public class AwsChunkedDecodingStream : Stream
             trailerCount++;
             if (trailerCount > MaxTrailersCount)
             {
-                throw new InvalidDataException($"Number of trailers exceeds maximum limit of {MaxTrailersCount}.");
+                throw AwsChunkedErrors.Malformed($"Number of trailers exceeds maximum limit of {MaxTrailersCount}.");
             }
 
             int colon = line.IndexOf(':');
@@ -568,10 +557,13 @@ public class AwsChunkedDecodingStream : Stream
                 }
                 else
                 {
+                    if (name.StartsWith("x-amz-checksum-", StringComparison.OrdinalIgnoreCase) && Trailers.ContainsKey(name))
+                        throw new S3Exception(new Error(ErrorCode.InvalidRequest, "Duplicate checksum trailer."));
                     Trailers[name] = val;
                 }
             }
         }
+        HasFinalChunk = true;
         return trailerSig;
     }
 
@@ -594,7 +586,7 @@ public class AwsChunkedDecodingStream : Stream
                     sb.Append((char)b);
                     sb.Append((char)next);
                     if (sb.Length > MaxLineLength)
-                        throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
+                        throw AwsChunkedErrors.Malformed($"Header line exceeds maximum length of {MaxLineLength} characters.");
                 }
                 break;
             }
@@ -604,7 +596,7 @@ public class AwsChunkedDecodingStream : Stream
             sb.Append((char)b);
             if (sb.Length > MaxLineLength)
             {
-                throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
+                throw AwsChunkedErrors.Malformed($"Header line exceeds maximum length of {MaxLineLength} characters.");
             }
         }
 
@@ -625,8 +617,7 @@ public class AwsChunkedDecodingStream : Stream
         string headerLine = ReadLineSync();
         if (string.IsNullOrEmpty(headerLine))
         {
-            _EndOfStream = true;
-            return;
+            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The signed chunk stream is missing its final chunk."));
         }
 
         long chunkSize = ParseChunkSize(headerLine);
@@ -634,24 +625,10 @@ public class AwsChunkedDecodingStream : Stream
 
         if (chunkSize == 0)
         {
-            if (!string.IsNullOrEmpty(signature))
-            {
-                bool validFinal = _Signer!.ValidateChunk(Array.Empty<byte>(), signature!);
-                if (!validFinal)
-                {
-                    throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature for final chunk."));
-                }
-            }
+            ValidateChunkSignature(Array.Empty<byte>(), signature, "final chunk");
 
             string? trailerSig = ReadTrailersSync();
-            if (!string.IsNullOrEmpty(trailerSig))
-            {
-                bool validTrailer = _Signer!.ValidateTrailer(Trailers, trailerSig!);
-                if (!validTrailer)
-                {
-                    throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The trailer signature does not match the computed trailer signature."));
-                }
-            }
+            ValidateTrailerSignature(trailerSig);
 
             _EndOfStream = true;
             return;
@@ -662,7 +639,7 @@ public class AwsChunkedDecodingStream : Stream
 #else
         if (chunkSize > 0x7FFFFFC7)
 #endif
-            throw new InvalidDataException($"Chunk size {chunkSize} exceeds supported in-memory buffer limit.");
+            throw AwsChunkedErrors.Malformed($"Chunk size {chunkSize} exceeds supported in-memory buffer limit.");
 
         byte[] chunkData = new byte[(int)chunkSize];
         int totalRead = 0;
@@ -671,25 +648,49 @@ public class AwsChunkedDecodingStream : Stream
             int n = ReadInnerBytesSync(chunkData, totalRead, (int)chunkSize - totalRead);
             if (n <= 0)
             {
-                throw new EndOfStreamException($"Premature end of stream while reading chunk data (expected {chunkSize}, got {totalRead}).");
+                throw AwsChunkedErrors.Truncated($"Premature end of stream while reading chunk data (expected {chunkSize}, got {totalRead}).");
             }
             totalRead += n;
         }
 
         ConsumeCrLfSync();
 
-        if (!string.IsNullOrEmpty(signature))
-        {
-            bool valid = _Signer!.ValidateChunk(chunkData, signature!);
-            if (!valid)
-            {
-                throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The chunk signature does not match the computed signature."));
-            }
-        }
+        ValidateChunkSignature(chunkData, signature, "chunk");
 
         _CurrentChunkBuffer = chunkData;
         _CurrentChunkOffset = 0;
         _CurrentChunkAvailable = totalRead;
+    }
+
+    private void ValidateChunkSignature(byte[] chunkData, string? signature, string chunkDescription)
+    {
+        if (signature is null || signature.Length == 0)
+        {
+            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, $"The signature for the {chunkDescription} is missing."));
+        }
+
+        if (!_Signer!.ValidateChunk(chunkData, signature))
+        {
+            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, $"The signature for the {chunkDescription} does not match."));
+        }
+    }
+
+    private void ValidateTrailerSignature(string? trailerSignature)
+    {
+        if (trailerSignature is null || trailerSignature.Length == 0)
+        {
+            if (_RequireTrailerSignature)
+            {
+                throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The trailer signature is missing."));
+            }
+
+            return;
+        }
+
+        if (!_Signer!.ValidateTrailer(Trailers, trailerSignature))
+        {
+            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The trailer signature does not match the computed trailer signature."));
+        }
     }
 
     private string? ReadTrailersSync()
@@ -704,7 +705,7 @@ public class AwsChunkedDecodingStream : Stream
             trailerCount++;
             if (trailerCount > MaxTrailersCount)
             {
-                throw new InvalidDataException($"Number of trailers exceeds maximum limit of {MaxTrailersCount}.");
+                throw AwsChunkedErrors.Malformed($"Number of trailers exceeds maximum limit of {MaxTrailersCount}.");
             }
 
             int colon = line.IndexOf(':');
@@ -718,10 +719,13 @@ public class AwsChunkedDecodingStream : Stream
                 }
                 else
                 {
+                    if (name.StartsWith("x-amz-checksum-", StringComparison.OrdinalIgnoreCase) && Trailers.ContainsKey(name))
+                        throw new S3Exception(new Error(ErrorCode.InvalidRequest, "Duplicate checksum trailer."));
                     Trailers[name] = val;
                 }
             }
         }
+        HasFinalChunk = true;
         return trailerSig;
     }
 
@@ -743,7 +747,7 @@ public class AwsChunkedDecodingStream : Stream
                     sb.Append((char)b);
                     sb.Append((char)next);
                     if (sb.Length > MaxLineLength)
-                        throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
+                        throw AwsChunkedErrors.Malformed($"Header line exceeds maximum length of {MaxLineLength} characters.");
                 }
                 break;
             }
@@ -753,7 +757,7 @@ public class AwsChunkedDecodingStream : Stream
             sb.Append((char)b);
             if (sb.Length > MaxLineLength)
             {
-                throw new InvalidDataException($"Header line exceeds maximum length of {MaxLineLength} characters.");
+                throw AwsChunkedErrors.Malformed($"Header line exceeds maximum length of {MaxLineLength} characters.");
             }
         }
 

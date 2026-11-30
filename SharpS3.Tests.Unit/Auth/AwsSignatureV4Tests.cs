@@ -305,10 +305,10 @@ public partial class AwsSignatureV4Tests
     }
 
     [TestMethod]
-    public void BuildCanonicalQueryString_UnescapesPlusAndReencodes()
+    public void BuildCanonicalQueryString_TreatsPlusAsLiteralAndReencodes()
     {
         AwsSignatureV4.BuildCanonicalQueryString("http://example.com/test?prefix=foo+bar&title=hello%20world")
-            .Should().Be("prefix=foo%20bar&title=hello%20world");
+            .Should().Be("prefix=foo%2Bbar&title=hello%20world");
     }
 
     #endregion
@@ -770,6 +770,27 @@ public partial class AwsSignatureV4Tests
         ConstantTimeHelper.FixedTimeEqualsHex(hex1, hex4).Should().BeFalse();
         ConstantTimeHelper.FixedTimeEqualsHex(null, null).Should().BeTrue();
         ConstantTimeHelper.FixedTimeEqualsHex(hex1, null).Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsHex("0a", "\u0130a").Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsHex("0a", "\u0010a").Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsHex("gg", "gg").Should().BeFalse();
+    }
+
+    [TestMethod]
+    public void ConstantTimeHelper_FixedTimeEqualsStringMethods_HandleEqualityAndEdgeCases()
+    {
+        ConstantTimeHelper.FixedTimeEqualsString("same", "same").Should().BeTrue();
+        ConstantTimeHelper.FixedTimeEqualsString("same", "Same").Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsString("same", "different").Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsString(null, null).Should().BeTrue();
+        ConstantTimeHelper.FixedTimeEqualsString("value", null).Should().BeFalse();
+
+        ConstantTimeHelper.FixedTimeEqualsStringOrdinalIgnoreCase("s3Bucket", "S3bUcKeT").Should().BeTrue();
+        ConstantTimeHelper.FixedTimeEqualsStringOrdinalIgnoreCase("same", "sane").Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsStringOrdinalIgnoreCase("same", "short").Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsStringOrdinalIgnoreCase(null, null).Should().BeTrue();
+        ConstantTimeHelper.FixedTimeEqualsStringOrdinalIgnoreCase("value", null).Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsStringOrdinalIgnoreCase("@", "`").Should().BeFalse();
+        ConstantTimeHelper.FixedTimeEqualsStringOrdinalIgnoreCase("a", "\u0161").Should().BeFalse();
     }
 
     [TestMethod]
@@ -801,6 +822,12 @@ public partial class AwsSignatureV4Tests
 
         Func<Task> act = async () => await SharpS3Server.ValidateSignatureAsync(req, settings, null, default);
         await act.Should().NotThrowAsync();
+
+        string signature = req.Signature!;
+        req.Signature = ((char)(signature[0] + 0x100)) + signature.Substring(1);
+        Action malformed = () => S3RequestAuthenticator.ValidateV4Signature(req, "TESTSECRET", settings);
+        malformed.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
     }
 
     [TestMethod]
@@ -914,20 +941,20 @@ public partial class AwsSignatureV4Tests
         var reqInvalidDate = new S3Request("GET", "/bucket/file.txt", new Dictionary<string, string>(), headersInvalidDate, Stream.Null, settings);
         Func<Task> actInvalid = async () => await SharpS3Server.ValidateSignatureAsync(reqInvalidDate, settings, null, default);
         (await actInvalid.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+            .Which.Error.Code.Should().Be(ErrorCode.AuthorizationHeaderMalformed);
 
         // Standard ISO8601 format that TryParse parses successfully
         string validIsoDate = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
         var headersIsoDate = new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
-            ["authorization"] = new[] { "AWS4-HMAC-SHA256 Credential=TESTKEY/20261121/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=0123456789abcdef" },
+            ["authorization"] = new[] { $"AWS4-HMAC-SHA256 Credential=TESTKEY/{DateTime.UtcNow:yyyyMMdd}/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=0123456789abcdef" },
             ["x-amz-date"] = new[] { validIsoDate }
         };
         var reqIsoDate = new S3Request("GET", "/bucket/file.txt", new Dictionary<string, string>(), headersIsoDate, Stream.Null, settings);
         Func<Task> actIso = async () => await SharpS3Server.ValidateSignatureAsync(reqIsoDate, settings, null, default);
         (await actIso.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+            .Which.Error.Code.Should().Be(ErrorCode.AuthorizationHeaderMalformed);
     }
 
     [TestMethod]
@@ -965,7 +992,7 @@ public partial class AwsSignatureV4Tests
         };
         var headers1 = new Dictionary<string, string[]> { ["host"] = new[] { "127.0.0.1:9000" } };
 
-        Func<Task> act1 = async () => await server.ReceiveRequestAsync("GET", "/b/k", queryParameters: queryInvalidExp, headers: headers1);
+        Func<Task> act1 = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", queryParameters: queryInvalidExp, headers: headers1);
         var ex1 = await act1.Should().ThrowAsync<S3Exception>();
         ex1.Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
 
@@ -981,7 +1008,7 @@ public partial class AwsSignatureV4Tests
         };
         var headers2 = new Dictionary<string, string[]> { ["host"] = new[] { "127.0.0.1:9000" } };
 
-        Func<Task> act2 = async () => await server.ReceiveRequestAsync("GET", "/b/k", queryParameters: queryExpired, headers: headers2);
+        Func<Task> act2 = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", queryParameters: queryExpired, headers: headers2);
         var ex2 = await act2.Should().ThrowAsync<S3Exception>();
         ex2.Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
 
@@ -993,7 +1020,7 @@ public partial class AwsSignatureV4Tests
             ["x-amz-date"] = new[] { DateTime.UtcNow.AddMinutes(-60).ToString(Constants.AmazonTimestampFormatCompact) }
         };
 
-        Func<Task> act3 = async () => await server.ReceiveRequestAsync("GET", "/b/k", headers: headers3);
+        Func<Task> act3 = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", headers: headers3);
         var ex3 = await act3.Should().ThrowAsync<S3Exception>();
         ex3.Which.Error.Code.Should().Be(ErrorCode.RequestTimeTooSkewed);
     }

@@ -109,6 +109,7 @@ using SharpS3;
 using SharpS3.Dispatch;
 using SharpS3.Extensions;
 using SharpS3.Storage;
+using SharpS3.Storage.FileStorage;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -118,7 +119,7 @@ builder.Configuration.GetSection("SharpS3").Bind(settings);
 
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton<ISharpS3Server, SharpS3Server>();
-builder.Services.AddSingleton<IS3StorageBackend>(_ => new FileSystemStorageBackend(@"C:\Data\S3Storage"));
+builder.Services.AddSingleton<IS3StorageBackend>(_ => new FileSystemStorageBackend(@"C:\Data\S3Storage", @"C:\Data\S3Staging"));
 builder.Services.AddSingleton<S3RequestDispatcher>();
 
 var app = builder.Build();
@@ -152,7 +153,6 @@ SharpS3 settings can be configured directly in your `appsettings.json`:
 {
   "SharpS3": {
     "EnableSignatures": true,
-    "EnableSignatureV2": false,
     "RouteSuffixRangesToReadRange": true,
     "EmitCorsHeaders": true,
     "AllowedCorsOrigins": [
@@ -182,3 +182,26 @@ builder.Host.UseWindowsService();
 // Linux systemd Daemon
 builder.Host.UseSystemd();
 ```
+
+---
+
+## 6. Disposal Guarantee — `S3ServerResponse.Dispose()`
+
+SharpS3 is **transport-agnostic**: it creates the response body stream but cannot know when the hosting framework has finished writing it to the HTTP client. For `GetObject` and `GetObjectRange`, the response body stream is the `S3ObjectPayload.Stream` — typically a `FileStream` (or `SubStream` wrapping one) opened by the storage backend. **The hosting framework must dispose the `S3ServerResponse` once the body has been fully streamed to the client, and on every exception path.** Failing to do so leaves the underlying file handle open, causing file stream leaks.
+
+The `MapSharpS3` endpoint sample already satisfies this contract by wrapping the response in `using`:
+
+```csharp
+using var response = await dispatcher.DispatchAsync(s3Request, context.RequestAborted);
+// ... write headers and stream BodyStream to context.Response.Body ...
+// `using` disposes the response (and thus BodyStream / the underlying file stream) on both
+// the success path and any exception path.
+```
+
+Key rules for hosts:
+
+1. **Always dispose the response** — use `using var response` or `try/finally` with `response.Dispose()`.
+2. **Dispose after streaming** — the body stream must remain open while `CopyToAsync(context.Response.Body, ...)` runs; dispose only after it completes.
+3. **Dispose on exceptions** — the `using` statement or `finally` block ensures disposal even if writing to the response fails.
+4. **Do not dispose the payload separately** — `S3RequestDispatcher` transfers ownership of `S3ObjectPayload.Stream` to `S3ServerResponse.BodyStream` on the success path. Dispose the response, not the payload; disposing the response closes the stream. Internal error paths (304 Not Modified, exceptions) already dispose the payload internally.
+

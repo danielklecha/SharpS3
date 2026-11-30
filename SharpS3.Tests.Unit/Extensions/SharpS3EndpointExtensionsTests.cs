@@ -17,6 +17,7 @@ using SharpS3;
 using SharpS3.Dispatch;
 using SharpS3.Extensions;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 
 [TestClass]
 public class SharpS3EndpointExtensionsTests
@@ -95,4 +96,21 @@ public class SharpS3EndpointExtensionsTests
         var body = await resp.Content.ReadAsStringAsync();
         body.Should().Contain("<Code>NoSuchBucket</Code>");
     }
+
+    [TestMethod]
+    public async Task MapSharpS3_RejectsSseHeadersWithNotImplemented()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("sse-bucket", null);
+        using var request = new HttpRequestMessage(HttpMethod.Put, "/sse-bucket/file.txt")
+        {
+            Content = new StringContent("plaintext")
+        };
+        request.Headers.Add("x-amz-server-side-encryption", "AES256");
+
+        using var response = await _client!.SendAsync(request);
+        response.StatusCode.Should().Be(HttpStatusCode.NotImplemented);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("<Code>NotImplemented</Code>");
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("sse-bucket", "file.txt")).Should().BeNull();
+    }
 }
+

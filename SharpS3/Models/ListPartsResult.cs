@@ -121,6 +121,10 @@ namespace SharpS3.Models
         [XmlIgnore]
         public bool IncludeChecksumAlgorithm { get; set; } = false;
 
+        /// <summary>Checksum type configured for the upload.</summary>
+        [XmlElement(ElementName = "ChecksumType")]
+        public string? ChecksumType { get; set; }
+
         /// <summary>
         /// Parts.
         /// </summary>

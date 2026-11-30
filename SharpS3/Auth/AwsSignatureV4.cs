@@ -443,8 +443,8 @@ public class AwsSignatureV4 : IDisposable
                 val = string.Empty;
             }
 
-            string unescapedKey = Uri.UnescapeDataString(key.Replace("+", " "));
-            string unescapedVal = Uri.UnescapeDataString(val.Replace("+", " "));
+            string unescapedKey = Uri.UnescapeDataString(key);
+            string unescapedVal = Uri.UnescapeDataString(val);
 
             if (unescapedKey.Equals("X-Amz-Signature", StringComparison.OrdinalIgnoreCase))
                 continue;

@@ -3,6 +3,7 @@ namespace SharpS3.Protocol;
 using System;
 using System.Globalization;
 using System.Linq;
+using SharpS3.Auth;
 using SharpS3.Exceptions;
 using SharpS3.Models;
 
@@ -31,7 +32,7 @@ public static class ConditionalHeaderEvaluator
         // 1. If-Match
         if (req.IfMatch != null && req.IfMatch.Count > 0)
         {
-            bool match = req.IfMatch.Any(t => t == "*" || string.Equals(t.Trim('"'), cleanEtag, StringComparison.Ordinal));
+            bool match = req.IfMatch.Any(t => t == "*" || ConstantTimeHelper.FixedTimeEqualsString(t.Trim('"'), cleanEtag));
             if (!match)
             {
                 throw new S3Exception(new Error(ErrorCode.PreconditionFailed, "At least one of the pre-conditions you specified did not hold."));
@@ -51,7 +52,7 @@ public static class ConditionalHeaderEvaluator
         // 3. If-None-Match
         if (req.IfNoneMatch != null && req.IfNoneMatch.Count > 0)
         {
-            bool match = req.IfNoneMatch.Any(t => t == "*" || string.Equals(t.Trim('"'), cleanEtag, StringComparison.Ordinal));
+            bool match = req.IfNoneMatch.Any(t => t == "*" || ConstantTimeHelper.FixedTimeEqualsString(t.Trim('"'), cleanEtag));
             if (match)
             {
                 if (req.HttpMethod == "GET" || req.HttpMethod == "HEAD")
@@ -94,7 +95,7 @@ public static class ConditionalHeaderEvaluator
         // 1. x-amz-copy-source-if-match
         if (req.CopySourceIfMatch != null && req.CopySourceIfMatch.Count > 0)
         {
-            bool match = req.CopySourceIfMatch.Any(t => t == "*" || string.Equals(t.Trim('"'), cleanEtag, StringComparison.Ordinal));
+            bool match = req.CopySourceIfMatch.Any(t => t == "*" || ConstantTimeHelper.FixedTimeEqualsString(t.Trim('"'), cleanEtag));
             if (!match) throw new S3Exception(new Error(ErrorCode.PreconditionFailed));
         }
         // 2. x-amz-copy-source-if-unmodified-since (only if If-Match is absent)
@@ -111,7 +112,7 @@ public static class ConditionalHeaderEvaluator
         // 3. x-amz-copy-source-if-none-match
         if (req.CopySourceIfNoneMatch != null && req.CopySourceIfNoneMatch.Count > 0)
         {
-            bool match = req.CopySourceIfNoneMatch.Any(t => t == "*" || string.Equals(t.Trim('"'), cleanEtag, StringComparison.Ordinal));
+            bool match = req.CopySourceIfNoneMatch.Any(t => t == "*" || ConstantTimeHelper.FixedTimeEqualsString(t.Trim('"'), cleanEtag));
             if (match) throw new S3Exception(new Error(ErrorCode.PreconditionFailed));
             // Skip if-modified-since when if-none-match is present
             return;

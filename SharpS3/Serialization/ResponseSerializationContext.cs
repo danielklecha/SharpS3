@@ -1,13 +1,13 @@
 namespace SharpS3.Serialization;
 
 using System;
+using System.Threading;
 
 /// <summary>
-/// Per-thread request details consulted by the S3 models while S3Server serializes a response, so the XML can take the
+/// Per-async-context request details consulted by the S3 models while S3Server serializes a response, so the XML can take the
 /// shape Amazon S3 uses for that request (ListObjects v1 versus v2, owner omission, DeleteObjects quiet mode) without
-/// modifying the objects returned by callbacks.  XmlSerializer runs synchronously on the calling thread, so a
-/// thread-static scope is safe for concurrent requests.  Outside a scope, every flag has its default value and the
-/// models serialize exactly as they did before.
+/// modifying the objects returned by callbacks.  Uses AsyncLocal so values flow correctly across await boundaries.
+/// Outside a scope, every flag has its default value and the models serialize exactly as they did before.
 /// </summary>
 internal static class ResponseSerializationContext
 {
@@ -18,7 +18,7 @@ internal static class ResponseSerializationContext
         /// </summary>
         internal static int ListType
         {
-            get { return _ListType; }
+            get { return _ListType.Value; }
         }
 
         /// <summary>
@@ -26,7 +26,7 @@ internal static class ResponseSerializationContext
         /// </summary>
         internal static bool SuppressListOwner
         {
-            get { return _SuppressListOwner; }
+            get { return _SuppressListOwner.Value; }
         }
 
         /// <summary>
@@ -34,16 +34,16 @@ internal static class ResponseSerializationContext
         /// </summary>
         internal static bool DeleteQuiet
         {
-            get { return _DeleteQuiet; }
+            get { return _DeleteQuiet.Value; }
         }
 
         #endregion
 
         #region Private-Members
 
-        [ThreadStatic] private static int _ListType;
-        [ThreadStatic] private static bool _SuppressListOwner;
-        [ThreadStatic] private static bool _DeleteQuiet;
+        private static readonly AsyncLocal<int> _ListType = new();
+        private static readonly AsyncLocal<bool> _SuppressListOwner = new();
+        private static readonly AsyncLocal<bool> _DeleteQuiet = new();
 
         #endregion
 
@@ -62,13 +62,13 @@ internal static class ResponseSerializationContext
             if (serialize == null)
                 throw new ArgumentNullException(nameof(serialize));
 
-            int priorListType = _ListType;
-            bool priorSuppress = _SuppressListOwner;
-            bool priorQuiet = _DeleteQuiet;
+            int priorListType = _ListType.Value;
+            bool priorSuppress = _SuppressListOwner.Value;
+            bool priorQuiet = _DeleteQuiet.Value;
 
-            _ListType = listType;
-            _SuppressListOwner = suppressListOwner;
-            _DeleteQuiet = deleteQuiet;
+            _ListType.Value = listType;
+            _SuppressListOwner.Value = suppressListOwner;
+            _DeleteQuiet.Value = deleteQuiet;
 
             try
             {
@@ -76,9 +76,9 @@ internal static class ResponseSerializationContext
             }
             finally
             {
-                _ListType = priorListType;
-                _SuppressListOwner = priorSuppress;
-                _DeleteQuiet = priorQuiet;
+                _ListType.Value = priorListType;
+                _SuppressListOwner.Value = priorSuppress;
+                _DeleteQuiet.Value = priorQuiet;
             }
         }
 

@@ -22,6 +22,9 @@ using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Serialization;
 using SharpS3.Storage;
+using SharpS3.Storage.CallbackStorage;
+using SharpS3.Storage.MemoryStorage;
+using SharpS3.Storage.FileStorage;
 using SharpS3.Streams;
 
 public partial class AwsChunkedDecodingStreamTests
@@ -311,7 +314,9 @@ public partial class AwsChunkedDecodingStreamTests
         var serverSigner = new AwsChunkSigner("20261114", "us-east-1", "s3", _SigningKey, SeedSignature);
         using var ms3 = new MemoryStream(Array.Empty<byte>());
         using var chunkedStream3 = new AwsChunkedDecodingStream(ms3, serverSigner);
-        chunkedStream3.Read(buf, 0, buf.Length).Should().Be(0);
+        Action actMissingFinalChunk = () => chunkedStream3.Read(buf, 0, buf.Length);
+        actMissingFinalChunk.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
     }
 
     [TestMethod]
@@ -394,14 +399,14 @@ public partial class AwsChunkedDecodingStreamTests
         string etag1 = ETagHelper.ComputeMultipartETag(GenerateDigests());
         etag1.Should().EndWith("-1\"");
 
-        // 2. Elements that are null or not 16 bytes
+        // Invalid digest lengths are rejected rather than silently replaced with zeroes.
         var invalidList = new List<byte[]>
         {
             null!,
             new byte[10]
         };
-        string etag2 = ETagHelper.ComputeMultipartETag(invalidList);
-        etag2.Should().EndWith("-2\"");
+        Action act = () => ETagHelper.ComputeMultipartETag(invalidList);
+        act.Should().Throw<ArgumentException>();
     }
 
     #endregion
@@ -427,16 +432,16 @@ public partial class AwsChunkedDecodingStreamTests
         string tempDir = Path.Combine(Path.GetTempPath(), "sharps3_test_fs_" + Guid.NewGuid().ToString("N"));
         try
         {
-            var backend = new FileSystemStorageBackend(tempDir);
-            await backend.CreateBucketAsync("testbucket", null);
+            var backend = new FileSystemStorageBackend(Path.Combine(tempDir, "storage"), Path.Combine(tempDir, "staging"));
+            await backend.CreateBucketService!.CreateBucketAsync("testbucket", null);
 
             // Create an empty subdirectory inside the bucket directory
-            string bucketDir = Path.Combine(tempDir, "testbucket");
+            string bucketDir = Path.Combine(tempDir, "storage", "testbucket");
             string subDir = Path.Combine(bucketDir, "emptysubdir");
             Directory.CreateDirectory(subDir);
 
             // Calling DeleteBucketAsync should detect IsIncludedDirectory == true and throw BucketNotEmpty
-            var act = async () => await backend.DeleteBucketAsync("testbucket");
+            var act = async () => await backend.DeleteBucketService!.DeleteBucketAsync("testbucket");
             var ex = await act.Should().ThrowAsync<S3Exception>();
             ex.Which.Error.Code.Should().Be(ErrorCode.BucketNotEmpty);
         }
@@ -457,11 +462,11 @@ public partial class AwsChunkedDecodingStreamTests
     public async Task InMemoryStorageBackend_CompleteMultipartUpload_Non16ByteETag_ComputesFallbackMD5()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("mybucket", null);
-        var init = await backend.CreateMultipartUploadAsync("mybucket", "mykey");
+        await backend.CreateBucketService!.CreateBucketAsync("mybucket", null);
+        var init = await backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mybucket", "mykey");
 
         byte[] partData = Encoding.UTF8.GetBytes("Part data for multipart fallback test");
-        await backend.UploadPartAsync("mybucket", "mykey", init.UploadId, 1, new MemoryStream(partData), partData.Length);
+        await backend.UploadPartService!.UploadPartAsync("mybucket", "mykey", init.UploadId, 1, new MemoryStream(partData), partData.Length);
 
         // Modify stored part's ETag to non-hex/non-16-byte
         backend.Uploads[init.UploadId].Parts[1].ETag = "\"custom-not-16-bytes\"";
@@ -474,7 +479,7 @@ public partial class AwsChunkedDecodingStreamTests
             }
         };
 
-        var result = await backend.CompleteMultipartUploadAsync("mybucket", "mykey", init.UploadId, completeUpload);
+        var result = await backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mybucket", "mykey", init.UploadId, completeUpload);
         result.Should().NotBeNull();
         result.ETag.Should().EndWith("-1\"");
     }
@@ -901,16 +906,16 @@ public partial class AwsChunkedDecodingStreamTests
         string tempDir = Path.Combine(Path.GetTempPath(), "sharps3_bktxml_" + Guid.NewGuid().ToString("N"));
         try
         {
-            var backend = new FileSystemStorageBackend(tempDir);
-            await backend.CreateBucketAsync("test-bucket", null);
-            string bucketDir = Path.Combine(tempDir, "test-bucket");
+            var backend = new FileSystemStorageBackend(Path.Combine(tempDir, "storage"), Path.Combine(tempDir, "staging"));
+            await backend.CreateBucketService!.CreateBucketAsync("test-bucket", null);
+            string bucketDir = Path.Combine(tempDir, "storage", "test-bucket");
             // Create .s3bucket.xml file (covers Path.GetFileName(f).Equals(".s3bucket.xml") == true on line 556)
             File.WriteAllText(Path.Combine(bucketDir, ".s3bucket.xml"), "<BucketMetadata />");
             // Also create a .s3meta.xml file to verify both parts of the condition
             File.WriteAllText(Path.Combine(bucketDir, "obj.s3meta.xml"), "<Metadata />");
 
             // DeleteBucketAsync should treat these files as non-objects and delete the bucket successfully
-            await backend.DeleteBucketAsync("test-bucket");
+            await backend.DeleteBucketService!.DeleteBucketAsync("test-bucket");
             Directory.Exists(bucketDir).Should().BeFalse();
         }
         finally
@@ -928,10 +933,10 @@ public partial class AwsChunkedDecodingStreamTests
         // Tests S3RequestDispatcher line 528: try { await _Backend.DeleteObjectAsync(...) } catch { }
         var backend = new CallbackStorageBackend
         {
-            PutObject = (b, k, s, l, ct, meta, token) => Task.FromResult("\"0102030405060708090a0b0c0d0e0f10\""),
+            PutObject = (b, k, s, l, ct, meta, sse, sseCAlgorithm, sseCKey, sseCMd5, kmsKeyId, token) => Task.FromResult("\"0102030405060708090a0b0c0d0e0f10\""),
             DeleteObject = (b, k, v, token) => throw new IOException("Disk failure during cleanup")
         };
-        var dispatcher = new S3RequestDispatcher(backend);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
         byte[] payloadData = "test data"u8.ToArray();
         string badMd5Base64 = Convert.ToBase64String(new byte[16]);
         var req = new S3Request(
@@ -945,7 +950,7 @@ public partial class AwsChunkedDecodingStreamTests
                 ["content-length"] = new[] { payloadData.Length.ToString() }
             },
             new MemoryStream(payloadData),
-            new SharpS3Settings()
+            new SharpS3Settings { EnableSignatures = false }
         );
 
         Func<Task> act = async () => await dispatcher.DispatchAsync(req);
@@ -959,9 +964,9 @@ public partial class AwsChunkedDecodingStreamTests
         // Tests S3RequestDispatcher line 526 false branch, line 530 throw; and line 531
         var backend = new CallbackStorageBackend
         {
-            PutObject = (b, k, s, l, ct, meta, token) => throw new InvalidOperationException("Backend storage error")
+            PutObject = (b, k, s, l, ct, meta, sse, sseCAlgorithm, sseCKey, sseCMd5, kmsKeyId, token) => throw new InvalidOperationException("Backend storage error")
         };
-        var dispatcher = new S3RequestDispatcher(backend);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
         byte[] payloadData = "test data"u8.ToArray();
         var req = new S3Request(
             "PUT",
@@ -1117,10 +1122,10 @@ public partial class AwsChunkedDecodingStreamTests
         {
             var backend = new CallbackStorageBackend
             {
-                PutObject = (b, k, s, l, ct, meta, token) => Task.FromResult("\"0102030405060708090a0b0c0d0e0f10\""),
+                PutObject = (b, k, s, l, ct, meta, sse, sseCAlgorithm, sseCKey, sseCMd5, kmsKeyId, token) => Task.FromResult("\"0102030405060708090a0b0c0d0e0f10\""),
                 DeleteObject = (b, k, v, token) => throw new IOException("Disk failure during cleanup")
             };
-            var dispatcher = new S3RequestDispatcher(backend);
+            var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
             byte[] payloadData = "test data"u8.ToArray();
             string badMd5Base64 = Convert.ToBase64String(new byte[16]);
             var req = new S3Request(
@@ -1176,7 +1181,7 @@ public partial class AwsChunkedDecodingStreamTests
                     Errors = new List<Error> { new Error(ErrorCode.NoSuchKey, "Key not found") }
                 })
             };
-            var dispatcher = new S3RequestDispatcher(backend);
+            var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
             string xml = "<Delete><Object><Key>key1</Key></Object><Object><Key>key2</Key></Object></Delete>";
             byte[] xmlBytes = Encoding.UTF8.GetBytes(xml);
             var req = new S3Request(
@@ -1258,15 +1263,17 @@ public partial class AwsChunkedDecodingStreamTests
         Directory.CreateDirectory(tempDir);
         try
         {
-            var fsBackend = new FileSystemStorageBackend(tempDir);
-            await fsBackend.CreateBucketAsync("bkt", null);
-            var dispatcher = new S3RequestDispatcher(fsBackend, new SharpS3Settings());
+            var fsBackend = new FileSystemStorageBackend(Path.Combine(tempDir, "storage"), Path.Combine(tempDir, "staging"));
+            await fsBackend.CreateBucketService!.CreateBucketAsync("bkt", null);
+            var dispatcher = new S3RequestDispatcher(
+                fsBackend,
+                new SharpS3Settings { EnableSignatures = false });
 
-            var initMp = await fsBackend.CreateMultipartUploadAsync("bkt", "obj");
+            var initMp = await fsBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("bkt", "obj");
             var uploadId = initMp.UploadId;
             uploadId.Should().NotBeNullOrEmpty();
 
-            // 1. Upload part with bad Content-MD5 -> failure -> cleanup .part and .part.etag
+            // 1. Invalid Content-MD5 is rejected before storage writes the part.
             var partBytes = Encoding.UTF8.GetBytes("Part data content");
             var badMd5Req = new S3Request(
                 "PUT",
@@ -1282,7 +1289,7 @@ public partial class AwsChunkedDecodingStreamTests
                     ["content-md5"] = new[] { Convert.ToBase64String(new byte[16]) }
                 },
                 new MemoryStream(partBytes),
-                new SharpS3Settings()
+                new SharpS3Settings { EnableSignatures = false }
             );
 
             var actBadMd5 = async () => await dispatcher.DispatchAsync(badMd5Req);
@@ -1295,7 +1302,7 @@ public partial class AwsChunkedDecodingStreamTests
             File.Exists(partFile).Should().BeFalse();
             File.Exists(etagFile).Should().BeFalse();
 
-            // 2. Upload part failure where FileDeleter throws -> triggers catch (Exception cleanupEx) and rt?.RecordPutCleanupFailure (both with rt != null and rt == null)
+            // 2. Invalid payloads do not invoke cleanup callbacks because no part was persisted.
             using var actListener = new ActivityListener
             {
                 ShouldListenTo = _ => true,
@@ -1330,7 +1337,7 @@ public partial class AwsChunkedDecodingStreamTests
                 (await actBadMd5_2.Should().ThrowAsync<S3Exception>())
                     .Which.Error!.Code.Should().Be(ErrorCode.BadDigest);
 
-                // Now test with RequestTelemetry.Current == null and fresh stream
+                // Repeat with RequestTelemetry.Current == null and a fresh stream.
                 RequestTelemetry.Current = null;
                 var badMd5Req3 = new S3Request(
                     "PUT",
@@ -1352,7 +1359,7 @@ public partial class AwsChunkedDecodingStreamTests
                 (await actBadMd5_3.Should().ThrowAsync<S3Exception>())
                     .Which.Error!.Code.Should().Be(ErrorCode.BadDigest);
 
-                // Now test when FileDeleter is custom action that succeeds (does not throw)
+                // A successful custom deleter is also not needed when validation fails before storage.
                 bool customDeleterCalled = false;
                 fsBackend.FileDeleter = p => { customDeleterCalled = true; if (File.Exists(p)) File.Delete(p); };
                 var badMd5Req4 = new S3Request(
@@ -1374,7 +1381,7 @@ public partial class AwsChunkedDecodingStreamTests
                 var actBadMd5_4 = async () => await dispatcher.DispatchAsync(badMd5Req4);
                 (await actBadMd5_4.Should().ThrowAsync<S3Exception>())
                     .Which.Error!.Code.Should().Be(ErrorCode.BadDigest);
-                customDeleterCalled.Should().BeTrue();
+                customDeleterCalled.Should().BeFalse();
             }
             finally
             {
@@ -1384,9 +1391,11 @@ public partial class AwsChunkedDecodingStreamTests
 
             // 3. Upload part with non-filesystem backend (InMemoryStorageBackend) to cover the 'is FileSystemStorageBackend' false branch
             var memBackend = new InMemoryStorageBackend();
-            await memBackend.CreateBucketAsync("bkt", null);
-            var memDispatcher = new S3RequestDispatcher(memBackend, new SharpS3Settings());
-            var memInit = await memBackend.CreateMultipartUploadAsync("bkt", "obj");
+            await memBackend.CreateBucketService!.CreateBucketAsync("bkt", null);
+            var memDispatcher = new S3RequestDispatcher(
+                memBackend,
+                new SharpS3Settings { EnableSignatures = false });
+            var memInit = await memBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("bkt", "obj");
             var memUploadId = memInit.UploadId;
 
             var memBadMd5Req = new S3Request(
@@ -1403,7 +1412,7 @@ public partial class AwsChunkedDecodingStreamTests
                     ["content-md5"] = new[] { Convert.ToBase64String(new byte[16]) }
                 },
                 new MemoryStream(partBytes),
-                new SharpS3Settings()
+                new SharpS3Settings { EnableSignatures = false }
             );
             var actMemBadMd5 = async () => await memDispatcher.DispatchAsync(memBadMd5Req);
             (await actMemBadMd5.Should().ThrowAsync<S3Exception>())
@@ -1414,116 +1423,6 @@ public partial class AwsChunkedDecodingStreamTests
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, true);
         }
-    }
-
-    [TestMethod]
-    public void AwsSignatureV2_HeaderAuth_Mismatch_And_HeadersInStringToSign()
-    {
-        var headers = new Dictionary<string, string[]>
-        {
-            ["content-md5"] = new[] { "Q2hlY2sgSW50ZWdyaXR5IQ==" },
-            ["content-type"] = new[] { "application/octet-stream" },
-            ["x-amz-date"] = new[] { "Tue, 27 Mar 2007 19:36:42 +0000" },
-            ["authorization"] = new[] { "AWS AKIAIOSFODNN7EXAMPLE:WRONGSIGNATURE=" }
-        };
-        var req = new S3Request(
-            "PUT",
-            "/mybucket/mykey",
-            new Dictionary<string, string>(),
-            headers,
-            Stream.Null,
-            new SharpS3Settings()
-        );
-
-        var actInvalid = () => AwsSignatureV2.Validate(req, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
-        actInvalid.Should().Throw<S3Exception>()
-            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
-
-        // Also test valid signature computation including Content-MD5, Content-Type, and x-amz-date
-        var expectedSig = AwsSignatureV2.CalculateHeaderSignature(
-            "PUT",
-            "/mybucket/mykey",
-            "mybucket",
-            S3RequestStyle.PathStyle,
-            headers,
-            new Dictionary<string, string>(),
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-        );
-        var validHeaders = new Dictionary<string, string[]>
-        {
-            ["content-md5"] = new[] { "Q2hlY2sgSW50ZWdyaXR5IQ==" },
-            ["content-type"] = new[] { "application/octet-stream" },
-            ["x-amz-date"] = new[] { "Tue, 27 Mar 2007 19:36:42 +0000" },
-            ["authorization"] = new[] { $"AWS AKIAIOSFODNN7EXAMPLE:{expectedSig}" }
-        };
-        var validReq = new S3Request(
-            "PUT",
-            "/mybucket/mykey",
-            new Dictionary<string, string>(),
-            validHeaders,
-            Stream.Null,
-            new SharpS3Settings()
-        );
-        var actValid = () => AwsSignatureV2.Validate(validReq, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
-        actValid.Should().NotThrow();
-    }
-
-    [TestMethod]
-    public async Task SharpS3Server_ValidateV2Signature_WithNullAndNonNullTelemetry_Coverage()
-    {
-        var settings = new SharpS3Settings
-        {
-            EnableSignatures = true,
-            EnableSignatureV2 = true
-        };
-        settings.Credentials["AKIAIOSFODNN7EXAMPLE"] = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-
-        var reqFail = new S3Request(
-            "GET",
-            "/testbucket/testkey",
-            new Dictionary<string, string>(),
-            new Dictionary<string, string[]>
-            {
-                ["date"] = new[] { DateTime.UtcNow.ToString("r") },
-                ["authorization"] = new[] { "AWS AKIAIOSFODNN7EXAMPLE:WRONGSIGNATURE=" }
-            },
-            Stream.Null,
-            settings
-        );
-
-        // Validate with rt == null -> mismatch
-        var actFailNoTelemetry = async () => await SharpS3Server.ValidateSignatureAsync(reqFail, settings, null, default);
-        (await actFailNoTelemetry.Should().ThrowAsync<S3Exception>())
-            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
-
-        // Compute valid signature
-        var dateStr = DateTime.UtcNow.ToString("r");
-        var headersSuccess = new Dictionary<string, string[]>
-        {
-            ["date"] = new[] { dateStr }
-        };
-        var validSig = AwsSignatureV2.CalculateHeaderSignature(
-            "GET",
-            "/testbucket/testkey",
-            "testbucket",
-            S3RequestStyle.PathStyle,
-            headersSuccess,
-            new Dictionary<string, string>(),
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-        );
-        headersSuccess["authorization"] = new[] { $"AWS AKIAIOSFODNN7EXAMPLE:{validSig}" };
-        var reqSuccess = new S3Request(
-            "GET",
-            "/testbucket/testkey",
-            new Dictionary<string, string>(),
-            headersSuccess,
-            Stream.Null,
-            settings
-        );
-
-        // Validate success with rt == null
-        var actSuccessNoTelemetry = async () => await SharpS3Server.ValidateSignatureAsync(reqSuccess, settings, null, default);
-        await actSuccessNoTelemetry.Should().NotThrowAsync();
     }
 
     [TestMethod]
@@ -1860,10 +1759,11 @@ public partial class AwsChunkedDecodingStreamTests
         int readBadEof = await streamBadChunk.ReadAsync(buf, 0, buf.Length);
         readBadEof.Should().Be(0);
 
-        // 4. Buffered mode where ReadLineAsync returns empty
+        // 4. Signed streams must include the final chunk.
         using var streamBufferedEmpty = new AwsChunkedDecodingStream(new MemoryStream(Array.Empty<byte>()), signer);
-        int readBufEmpty = await streamBufferedEmpty.ReadAsync(buf, 0, buf.Length);
-        readBufEmpty.Should().Be(0);
+        Func<Task> actMissingFinalChunk = async () => await streamBufferedEmpty.ReadAsync(buf, 0, buf.Length);
+        (await actMissingFinalChunk.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
 
         // 5. Chunk size exceeding in-memory buffer limit
         var hugeChunkHeader = Encoding.ASCII.GetBytes("80000000;chunk-signature=abc\r\n");
@@ -1894,3 +1794,5 @@ public partial class AwsChunkedDecodingStreamTests
 
     #endregion
 }
+
+

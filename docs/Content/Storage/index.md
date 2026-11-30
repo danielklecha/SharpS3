@@ -8,7 +8,7 @@ This architectural decoupling provides total flexibility: you can run the exact 
 
 ## 1. Storage Architecture
 
-When a request arrives, `SharpS3Server` decodes the HTTP verb, headers, query string, and payload into a strongly-typed `S3Request`. The `S3RequestDispatcher` validates authentication and route constraints, and then invokes the corresponding method on `IS3StorageBackend`.
+When a request arrives, `SharpS3Server` decodes the HTTP verb, headers, query string, and payload into a strongly-typed `S3Request`. The `S3RequestDispatcher` validates authentication and route constraints, and then invokes the corresponding service exposed by `IS3StorageBackend`.
 
 ```
                     ┌───────────────────────────────────────────┐
@@ -43,7 +43,16 @@ When a request arrives, `SharpS3Server` decodes the HTTP verb, headers, query st
 
 ## 2. The `IS3StorageBackend` Interface
 
-The `IS3StorageBackend` interface defines methods across five operational categories:
+`IS3StorageBackend` exposes a nullable service for each operation. Each service defines the corresponding
+method below; null means that operation is unavailable. Use `S3StorageBackendBase` to leave unsupported
+services null without implementing every property. Some advanced services can also implement an operation
+as part of a larger contract, such as bounded listing or checksummed multipart uploads.
+`CopyObjectService` supports ordinary copies; `CopyObjectWithMetadataService` supports metadata replacement
+and can also handle ordinary copies. A provider can expose either independently.
+The built-in backends group related operations into stable service instances. Their services share provider
+state; filesystem and in-memory services also share coordination locks. Settings such as the default owner
+and part ETag validation remain configurable on the backend. Access operations through the corresponding
+service properties.
 
 ### Service Operations
 * `ListBucketsAsync`: Lists all buckets owned by the caller.
@@ -80,10 +89,14 @@ The `IS3StorageBackend` interface defines methods across five operational catego
 
 ### Metadata, Locking & ACL Operations
 * `GetObjectTagsAsync`, `SetObjectTagsAsync`, `DeleteObjectTagsAsync`: Object tagging.
-* `GetLegalHoldAsync`, `SetLegalHoldAsync`: Object Lock legal hold management.
-* `GetRetentionAsync`, `SetRetentionAsync`: Object Lock retention configuration.
+* `GetLegalHoldAsync`, `SetLegalHoldAsync`: Legal hold operations.
+* `GetRetentionAsync`, `SetRetentionAsync`: Fixed retention operations.
 * `GetObjectAclAsync`, `SetObjectAclAsync`, `DeleteObjectAclAsync`: Object access control policies.
-* `RestoreObjectAsync`: Archival restoration workflows.
+
+The in-memory backend supports version-specific legal hold and fixed retention with bucket defaults; it is
+ephemeral and does not provide AWS IAM Object Lock permissions. Governance bypass and event holds are rejected.
+The filesystem backend rejects Object Lock operations; legacy filesystem values were never enforced. Custom
+backends must enforce Object Lock protections themselves.
 
 ---
 
@@ -95,6 +108,23 @@ The `IS3StorageBackend` interface defines methods across five operational catego
 | **In-Memory** | `InMemoryStorageBackend` | Unit tests, integration tests, CI pipelines, local development, ephemeral mock servers. |
 | **Callback** | `CallbackStorageBackend` | Mocking specific backend behaviors or intercepting calls in tests. |
 | **Custom** | Custom implementation | Azure Blob Storage, Google Cloud Storage, PostgreSQL/SQLite large object stores. |
+
+### Capabilities and callback defaults
+
+Optional backend services are exposed through `ObjectLock`, `ObjectRestore`, `ChecksumPut`, `MultipartChecksums`, and
+`ListingLimits`; a null service means that service is unavailable. `StorageCapabilities` describes
+cross-cutting guarantees such as versioning. The in-memory backend provides versioning, Object Lock,
+and verified PUT and multipart checksum storage. The filesystem backend provides PUT and multipart
+checksum storage. Server-side encryption and restore are not supported by the built-in backends.
+Upload verification in the dispatcher is separate from durable checksum storage.
+
+`CallbackStorageBackend` exposes each operation only when its callback is configured and rejects missing
+callbacks with `NotImplemented`. Configure callbacks before using the backend; callback implementations are
+responsible for declaring only capabilities they actually enforce. Providers must keep service availability
+and capability guarantees stable while the backend is in use, including across multipart upload requests.
+
+`ObjectLockPolicy` provides reusable validation rules, not storage protection by itself. A lock-capable backend
+must enforce the rules atomically with version mutations and persist lock state durably where required.
 
 For detailed implementation guides, see:
 * [FileSystem Backend](FileSystemBackend.md)

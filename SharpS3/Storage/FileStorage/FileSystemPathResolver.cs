@@ -1,4 +1,4 @@
-namespace SharpS3.Storage.FileSystem;
+namespace SharpS3.Storage.FileStorage;
 
 using System;
 using System.Collections.Generic;
@@ -14,6 +14,7 @@ using SharpS3.Models;
 /// </summary>
 public static class FileSystemPathResolver
 {
+    private const string EmptyObjectSegmentToken = "~s3empty~";
     private static readonly HashSet<string> _WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "CON", "PRN", "AUX", "NUL",
@@ -71,7 +72,8 @@ public static class FileSystemPathResolver
             uploadId.Length > 128 ||
             uploadId.IndexOfAny(_InvalidFileNameChars) >= 0 ||
             uploadId.Contains('/') || uploadId.Contains('\\') ||
-            uploadId.Contains(".."))
+            uploadId.Contains("..") ||
+            IsWindowsReservedName(uploadId))
         {
             throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
         }
@@ -95,7 +97,9 @@ public static class FileSystemPathResolver
             throw new S3Exception(new Error(ErrorCode.InvalidBucketName));
         }
 
-        return Path.Combine(rootDirectory, bucket);
+        string path = Path.Combine(rootDirectory, bucket);
+        ThrowIfReparsePoint(path);
+        return path;
     }
 
     /// <summary>
@@ -112,47 +116,147 @@ public static class FileSystemPathResolver
         if (Encoding.UTF8.GetByteCount(key) > 1024)
             throw new S3Exception(new Error(ErrorCode.KeyTooLongError));
 
-        if (key == "." || key == "..")
-            throw new S3Exception(new Error(ErrorCode.InvalidRequest));
-
         string bPath = GetBucketPath(rootDirectory, bucket);
         if (!Directory.Exists(bPath)) throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+        if (string.IsNullOrEmpty(key) || key.Trim('/').Length == 0)
+            return bPath;
 
-        // Disallow NTFS Alternate Data Streams (colons)
-        if (key.IndexOf(':') >= 0)
-        {
-            throw new S3Exception(new Error(ErrorCode.InvalidRequest, "Colons are not permitted in object keys."));
-        }
+        string[] segments = key.Split('/');
+        if (segments.Length > 1 && segments[segments.Length - 1].Length == 0)
+            segments = segments.Take(segments.Length - 1).ToArray();
+        var encodedSegments = segments
+            .Select(segment => segment.Length == 0
+                ? EmptyObjectSegmentToken
+                : EncodeObjectPathSegment(segment))
+            .ToArray();
 
-        string[] segments = key.Split('/', '\\');
-        foreach (var segment in segments)
-        {
-            if (string.IsNullOrEmpty(segment)) continue;
-
-            if (IsInternalMetadataFile(segment))
-            {
-                throw new S3Exception(new Error(ErrorCode.AccessDenied, "Access to internal metadata files is prohibited."));
-            }
-
-            if (IsWindowsReservedName(segment))
-            {
-                throw new S3Exception(new Error(ErrorCode.InvalidRequest, "The specified key contains a reserved device name."));
-            }
-        }
-
-        string normalizedKey = key.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+        string normalizedKey = Path.Combine(encodedSegments);
         string fullPath = Path.GetFullPath(Path.Combine(bPath, normalizedKey));
 
-        // Path traversal defense
-        string bPathWithSep = bPath + Path.DirectorySeparatorChar;
+        EnsureResolvedPathIsWithinBucket(bPath, fullPath);
 
-        if (!fullPath.StartsWith(bPathWithSep, StringComparison.OrdinalIgnoreCase) &&
-            !fullPath.Equals(bPath, StringComparison.OrdinalIgnoreCase))
+        ThrowIfPathContainsReparsePoint(bPath, fullPath);
+        return fullPath;
+    }
+
+    internal static void EnsureResolvedPathIsWithinBucket(string bucketPath, string fullPath)
+    {
+        string bucketPathWithSeparator = bucketPath + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(bucketPathWithSeparator, StringComparison.OrdinalIgnoreCase) &&
+            !fullPath.Equals(bucketPath, StringComparison.OrdinalIgnoreCase))
         {
             throw new S3Exception(new Error(ErrorCode.InvalidRequest));
         }
+    }
 
-        return fullPath;
+    internal static string DecodeObjectRelativePath(string relativePath)
+    {
+        string[] segments = relativePath.Split(
+            new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+            StringSplitOptions.RemoveEmptyEntries);
+        return string.Join("/", segments.Select(segment =>
+            string.Equals(segment, EmptyObjectSegmentToken, StringComparison.Ordinal)
+                ? string.Empty
+                : Uri.UnescapeDataString(segment)));
+    }
+
+    internal static IEnumerable<string> EnumerateFilesSafely(string rootDirectory)
+    {
+        foreach ((string path, bool isDirectory) in EnumerateFileSystemEntriesSafely(rootDirectory))
+        {
+            if (!isDirectory)
+                yield return path;
+        }
+    }
+
+    internal static IEnumerable<string> EnumerateDirectoriesSafely(string rootDirectory)
+    {
+        foreach ((string path, bool isDirectory) in EnumerateFileSystemEntriesSafely(rootDirectory))
+        {
+            if (isDirectory)
+                yield return path;
+        }
+    }
+
+    private static IEnumerable<(string Path, bool IsDirectory)> EnumerateFileSystemEntriesSafely(
+        string rootDirectory)
+    {
+        var pending = new Stack<string>();
+        pending.Push(rootDirectory);
+        while (pending.Count > 0)
+        {
+            string current = pending.Pop();
+            ThrowIfReparsePoint(current);
+            foreach (string file in Directory.EnumerateFiles(current))
+            {
+                ThrowIfReparsePoint(file);
+                yield return (file, false);
+            }
+
+            foreach (string directory in Directory.EnumerateDirectories(current))
+            {
+                ThrowIfReparsePoint(directory);
+                yield return (directory, true);
+                pending.Push(directory);
+            }
+        }
+    }
+
+    private static string EncodeObjectPathSegment(string segment)
+    {
+        bool mustProtect = string.Equals(segment, EmptyObjectSegmentToken, StringComparison.Ordinal) ||
+            segment == "." ||
+            segment == ".." ||
+            segment.StartsWith(".", StringComparison.Ordinal) ||
+            IsInternalMetadataFile(segment) ||
+            IsWindowsReservedName(segment);
+        // Sidecar detection matches the ".s3meta.xml" suffix, so such keys must have their suffix encoded;
+        // encoding only the first character would leave them indistinguishable from metadata files.
+        int protectedSuffixIndex = segment.TrimEnd('.', ' ').EndsWith(".s3meta.xml", StringComparison.OrdinalIgnoreCase)
+            ? segment.TrimEnd('.', ' ').Length - 1
+            : -1;
+        var builder = new StringBuilder(segment.Length);
+        for (int i = 0; i < segment.Length; i++)
+        {
+            char c = segment[i];
+            bool unsafeChar = c == '%' || c == '\\' || c == ':' ||
+                c < 32 || c == '"' || c == '<' || c == '>' || c == '|' ||
+                c == '*' || c == '?';
+            if (unsafeChar || (i == 0 && mustProtect) || i == protectedSuffixIndex || (c == ' ' || c == '.') && i == segment.Length - 1)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(c.ToString());
+                foreach (byte b in bytes)
+                    builder.Append('%').Append(b.ToString("X2"));
+            }
+            else
+            {
+                builder.Append(c);
+            }
+        }
+        return builder.ToString();
+    }
+
+    private static void ThrowIfPathContainsReparsePoint(string bucketPath, string targetPath)
+    {
+        string? current = targetPath;
+        while (!string.IsNullOrEmpty(current) &&
+               current.Length >= bucketPath.Length &&
+               !string.Equals(current, Path.GetDirectoryName(bucketPath), StringComparison.OrdinalIgnoreCase))
+        {
+            ThrowIfReparsePoint(current);
+            if (string.Equals(current, bucketPath, StringComparison.OrdinalIgnoreCase))
+                break;
+            current = Path.GetDirectoryName(current);
+        }
+    }
+
+    internal static void ThrowIfReparsePoint(string path)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path))
+            return;
+        FileAttributes attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            throw new S3Exception(new Error(ErrorCode.InvalidRequest, "Filesystem links are not permitted in storage paths."));
     }
 
     /// <summary>
@@ -171,6 +275,7 @@ public static class FileSystemPathResolver
         {
             throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
         }
+        ThrowIfReparsePoint(stagingDir);
         return stagingDir;
     }
 
@@ -194,7 +299,7 @@ public static class FileSystemPathResolver
     /// Determines whether the specified object key represents a directory marker.
     /// </summary>
     public static bool IsDirectoryKey(string? key) =>
-        key != null && (key.EndsWith("/") || key.EndsWith("\\"));
+        key != null && key.EndsWith("/");
 
     /// <summary>
     /// Checks whether the specified directory is empty, ignoring internal S3 metadata files.
@@ -211,7 +316,11 @@ public static class FileSystemPathResolver
             }
             return true;
         }
-        catch
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
         {
             return false;
         }
@@ -267,3 +376,4 @@ public static class FileSystemPathResolver
         }
     }
 }
+

@@ -44,6 +44,24 @@ namespace SharpS3.Models
         public string ContentType { get; set; } = "application/octet-stream";
 
         /// <summary>
+        /// Version identifier for this object, when the backend supports versioning.
+        /// </summary>
+        [XmlIgnore]
+        public string? VersionId { get; set; }
+
+        /// <summary>Verified checksum stored with this object version.</summary>
+        [XmlIgnore]
+        public ObjectChecksum? Checksum { get; set; }
+
+        /// <summary>Legal hold associated with the selected object version.</summary>
+        [XmlIgnore]
+        public LegalHold? LegalHold { get; set; }
+
+        /// <summary>Retention associated with the selected object version.</summary>
+        [XmlIgnore]
+        public Retention? Retention { get; set; }
+
+        /// <summary>
         /// The size in bytes of the resource.
         /// </summary>
         [XmlElement(ElementName = "Size")]
@@ -84,6 +102,24 @@ namespace SharpS3.Models
         /// </summary>
         [XmlIgnore]
         public System.Collections.Generic.Dictionary<string, string> Metadata { get; set; } = new(System.StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Server-side encryption algorithm used (x-amz-server-side-encryption).
+        /// </summary>
+        [XmlIgnore]
+        public string? ServerSideEncryption { get; set; }
+
+        /// <summary>
+        /// Server-side encryption customer algorithm (x-amz-server-side-encryption-customer-algorithm).
+        /// </summary>
+        [XmlIgnore]
+        public string? ServerSideEncryptionCustomerAlgorithm { get; set; }
+
+        /// <summary>
+        /// Server-side encryption KMS key ID (x-amz-server-side-encryption-aws-kms-key-id).
+        /// </summary>
+        [XmlIgnore]
+        public string? ServerSideEncryptionAwsKmsKeyId { get; set; }
 
         #endregion
 

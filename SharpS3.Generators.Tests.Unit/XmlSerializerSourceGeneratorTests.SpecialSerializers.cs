@@ -317,38 +317,35 @@ namespace SharpS3.Models
     }
 
     [TestMethod]
-    public void SpecialSerializers_FileMetadata_And_FileSystemStorageBackend_ShouldGenerateCorrectly()
+    public void SpecialSerializers_FileMetadata_ShouldGenerateCorrectly()
     {
         string source = @"
 using System;
 using System.Collections.Generic;
 using System.Xml.Serialization;
 
-namespace SharpS3.Storage
+namespace SharpS3.Storage.FileStorage
 {
     public class Tagging { }
     public class LegalHold { }
     public class Retention { }
 
-    public class FileSystemStorageBackend
+    public class MetadataEntry
     {
-        public class MetadataEntry
-        {
-            public string? Key { get; set; }
-            public string? Value { get; set; }
-        }
+        public string? Key { get; set; }
+        public string? Value { get; set; }
+    }
 
-        [XmlRoot(""FileMetadata"")]
-        public class FileMetadata
-        {
-            public string? ContentType { get; set; }
-            public string? ETag { get; set; }
-            public DateTime LastModified { get; set; }
-            public FileSystemStorageBackend.MetadataEntry[]? UserMetadataEntries { get; set; }
-            public Tagging? Tags { get; set; }
-            public LegalHold? LegalHold { get; set; }
-            public Retention? Retention { get; set; }
-        }
+    [XmlRoot(""FileMetadata"")]
+    public class FileMetadata
+    {
+        public string? ContentType { get; set; }
+        public string? ETag { get; set; }
+        public DateTime LastModified { get; set; }
+        public MetadataEntry[]? UserMetadataEntries { get; set; }
+        public Tagging? Tags { get; set; }
+        public LegalHold? LegalHold { get; set; }
+        public Retention? Retention { get; set; }
     }
 }
 ";
@@ -356,8 +353,8 @@ namespace SharpS3.Storage
         diagnostics.Should().BeEmpty();
 
         var serializer = generatedTrees.First(t => t.FilePath.EndsWith("S3XmlGeneratedSerializer.g.cs")).ToString();
-        serializer.Should().Contain("Write_FileSystemStorageBackend_FileMetadata");
-        serializer.Should().Contain("Read_FileSystemStorageBackend_FileMetadata");
+        serializer.Should().Contain("Write_FileMetadata");
+        serializer.Should().Contain("Read_FileMetadata");
         serializer.Should().Contain("writer.WriteStartElement(\"UserMetadata\");");
         serializer.Should().Contain("case \"UserMetadata\":");
         serializer.Should().Contain("case \"Tagging\":");
@@ -725,3 +722,4 @@ namespace SharpS3.Models
         enumHelper.Should().NotContain("InvalidMember");
     }
 }
+

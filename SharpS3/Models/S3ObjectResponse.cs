@@ -71,6 +71,11 @@ public sealed class S3ObjectResponse : IDisposable
     public string? ETag { get; }
 
     /// <summary>
+    /// Version ID returned by S3, if versioning is enabled.
+    /// </summary>
+    public string? VersionId { get; internal set; }
+
+    /// <summary>
     /// Last-Modified timestamp.
     /// </summary>
     public DateTimeOffset? LastModified { get; }

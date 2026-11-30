@@ -24,32 +24,38 @@ jobs:
       with:
         dotnet-version: '10.0.x'
 
-    - name: Replace Version in csproj files
+    - name: Validate release version
+      env:
+        RELEASE_TAG: ${{ github.ref_name }}
       run: |
-        tag=$(echo "${{ github.ref_name }}" | sed 's/^v//')
-        find . -type f -name "*.csproj" -exec sed -i "s/<Version>.*<\/Version>/<Version>${tag}<\/Version>/g" {} \;
+        if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Release tag must use the stable vMAJOR.MINOR.PATCH format." >&2
+          exit 1
+        fi
+        echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
 
     - name: Restore dependencies
       run: dotnet restore SharpS3.slnx
 
     - name: Build (Standard)
-      run: dotnet build SharpS3.slnx --configuration Release --no-restore
+      run: dotnet build SharpS3.slnx --configuration Release --no-restore -p:Version="$RELEASE_VERSION"
 
     - name: Test
       run: dotnet test SharpS3.slnx --configuration Release --no-build
 
     - name: Pack (Standard)
-      run: dotnet pack SharpS3/SharpS3.csproj --configuration Release --no-build
+      run: dotnet pack SharpS3/SharpS3.csproj --configuration Release --no-build -p:Version="$RELEASE_VERSION"
 
     - name: Create Strong Name Assembly Key File
-      run: |
-        echo "${{ secrets.STRONG_NAME_KEY }}" | base64 --decode > SharpS3.snk
+      env:
+        STRONG_NAME_KEY: ${{ secrets.STRONG_NAME_KEY }}
+      run: printf '%s' "$STRONG_NAME_KEY" | base64 --decode > SharpS3.snk
 
     - name: Build (Strong-Named)
-      run: dotnet build SharpS3/SharpS3.csproj --configuration Release --no-restore /p:SignAssembly=true /p:AssemblyOriginatorKeyFile=$PWD/SharpS3.snk
+      run: dotnet build SharpS3/SharpS3.csproj --configuration Release --no-restore -p:Version="$RELEASE_VERSION" /p:SignAssembly=true /p:AssemblyOriginatorKeyFile=$PWD/SharpS3.snk
 
     - name: Pack (Strong-Named)
-      run: dotnet pack SharpS3/SharpS3.csproj --configuration Release --no-build /p:PackageId=SharpS3.StrongName
+      run: dotnet pack SharpS3/SharpS3.csproj --configuration Release --no-build -p:PackageId=SharpS3.StrongName -p:Version="$RELEASE_VERSION"
 
     - name: NuGet Login
       id: login
@@ -58,14 +64,16 @@ jobs:
         user: ${{ secrets.NUGET_USER }}
 
     - name: Publish to NuGet
-      run: dotnet nuget push **/*.nupkg --source https://api.nuget.org/v3/index.json --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --skip-duplicate
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+      run: dotnet nuget push **/*.nupkg --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
 
     - name: Create GitHub Release
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        RELEASE_TAG: ${{ github.ref_name }}
       run: |
-        tag=${{ github.ref_name }}
-        gh release create "$tag" --generate-notes
+        gh release create "$RELEASE_TAG" --generate-notes
 
   publish-docs-to-pages:
     uses: ./.github/workflows/publish-docs-to-pages.yml

@@ -74,6 +74,8 @@ public enum S3RequestType
         /// </summary>
         [EnumMember(Value = "BucketReadLogging")]
         BucketReadLogging,
+        /// <summary>Read bucket Object Lock configuration.</summary>
+        BucketReadObjectLock,
         /// <summary>
         /// Read a bucket's tags.
         /// </summary>
@@ -109,6 +111,8 @@ public enum S3RequestType
         /// </summary>
         [EnumMember(Value = "BucketWriteLogging")]
         BucketWriteLogging,
+        /// <summary>Write bucket Object Lock configuration.</summary>
+        BucketWriteObjectLock,
         /// <summary>
         /// Write a bucket's tags.
         /// </summary>
@@ -266,6 +270,13 @@ public enum S3RequestType
         /// </summary>
         [EnumMember(Value = "Options")]
         Options,
+
+        /// <summary>
+        /// A recognized S3 sub-resource or sub-resource/method combination that SharpS3 does not implement.
+        /// Dispatched as NotImplemented and never routed to a base bucket or object operation.
+        /// </summary>
+        [EnumMember(Value = "Unsupported")]
+        Unsupported,
 
         #endregion
     }

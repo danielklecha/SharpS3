@@ -164,20 +164,6 @@ using System.Xml;
 [global::System.CodeDom.Compiler.GeneratedCode(""SharpS3.Generators"", ""1.0.0"")]
 internal static class S3XmlEncodingHelper
 {
-    private static readonly System.Collections.Generic.HashSet<string> _UrlEncodedElements = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
-    {
-        ""Key"",
-        ""Prefix"",
-        ""Delimiter"",
-        ""Marker"",
-        ""NextMarker"",
-        ""StartAfter"",
-        ""KeyMarker"",
-        ""NextKeyMarker""
-    };
-
-    public static bool IsListingElement(string elementName) => _UrlEncodedElements.Contains(elementName);
-
     public static string UrlEncode(string? value)
     {
         if (string.IsNullOrEmpty(value)) return value ?? string.Empty;
@@ -215,7 +201,24 @@ internal static class S3XmlEncodingHelper
         {
             return parsed.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(parsed, DateTimeKind.Utc) : parsed.ToUniversalTime();
         }
-        return DateTime.UtcNow;
+        throw new XmlException(""Invalid XML date-time value."");
+    }
+
+    public static DateTime? ReadNullableDateTime(XmlReader reader)
+    {
+        string? nil = reader.GetAttribute(""nil"", ""http://www.w3.org/2001/XMLSchema-instance"");
+        if (nil != null)
+        {
+            bool isNil;
+            try { isNil = XmlConvert.ToBoolean(nil); }
+            catch (FormatException ex) { throw new XmlException(""Invalid xsi:nil value."", ex); }
+            if (isNil)
+            {
+                reader.Skip();
+                return null;
+            }
+        }
+        return ParseDateTime(reader.ReadElementContentAsString());
     }
 }
 ";
@@ -316,6 +319,7 @@ using System.Text;
 using System.Xml;
 using SharpS3.Models;
 using SharpS3.Storage;
+using SharpS3.Storage.FileStorage;
 
 [global::System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
 [global::System.CodeDom.Compiler.GeneratedCode(""SharpS3.Generators"", ""1.0.0"")]
@@ -393,12 +397,7 @@ internal static partial class S3XmlGeneratedSerializer
         }
 
         // General class serializer
-        var properties = model.GetMembers().OfType<IPropertySymbol>()
-            .Where(p => p.DeclaredAccessibility == Accessibility.Public && !p.IsStatic && !p.IsIndexer)
-            .Where(p => !p.GetAttributes().Any(a => a.AttributeClass!.Name == "XmlIgnoreAttribute"))
-            .Where(p => (p.SetMethod != null && p.SetMethod.DeclaredAccessibility == Accessibility.Public) ||
-                        (p.Type is INamedTypeSymbol n && (n.Name == "List" || n.AllInterfaces.Any(i => i.Name == "IEnumerable"))))
-            .ToList();
+        var properties = GetSerializableProperties(model);
 
         // Check if there are ShouldSerialize methods on the class or base types
         var methods = new List<IMethodSymbol>();
@@ -458,6 +457,48 @@ internal static partial class S3XmlGeneratedSerializer
         sb.AppendLine("        return result;");
         sb.AppendLine("    }");
         sb.AppendLine();
+    }
+
+    private static List<IPropertySymbol> GetSerializableProperties(INamedTypeSymbol model)
+    {
+        var hierarchy = new Stack<INamedTypeSymbol>();
+        for (INamedTypeSymbol? current = model;
+             current != null && current.SpecialType != SpecialType.System_Object;
+             current = current.BaseType)
+        {
+            hierarchy.Push(current);
+        }
+
+        var properties = new List<IPropertySymbol>();
+        var propertyIndices = new Dictionary<string, int>(StringComparer.Ordinal);
+        while (hierarchy.Count > 0)
+        {
+            foreach (var property in hierarchy.Pop().GetMembers().OfType<IPropertySymbol>())
+            {
+                if (property.DeclaredAccessibility != Accessibility.Public || property.IsStatic || property.IsIndexer)
+                    continue;
+                if (property.GetAttributes().Any(a => a.AttributeClass!.Name == "XmlIgnoreAttribute"))
+                    continue;
+                if ((property.SetMethod == null || property.SetMethod.DeclaredAccessibility != Accessibility.Public) &&
+                    !(property.Type is INamedTypeSymbol collection &&
+                      (collection.Name == "List" || collection.AllInterfaces.Any(i => i.Name == "IEnumerable"))))
+                {
+                    continue;
+                }
+
+                if (propertyIndices.TryGetValue(property.Name, out int index))
+                {
+                    properties[index] = property;
+                }
+                else
+                {
+                    propertyIndices.Add(property.Name, properties.Count);
+                    properties.Add(property);
+                }
+            }
+        }
+
+        return properties;
     }
 
     private static void GeneratePropertyWrite(StringBuilder sb, INamedTypeSymbol model, IPropertySymbol prop, List<IMethodSymbol> methods)
@@ -621,7 +662,7 @@ internal static partial class S3XmlGeneratedSerializer
         }
         else if (propType is INamedTypeSymbol nNullable && nNullable.ConstructedFrom.SpecialType == SpecialType.System_Nullable_T && nNullable.TypeArguments[0].SpecialType == SpecialType.System_DateTime)
         {
-            sb.AppendLine($"                        result.{propName} = S3XmlEncodingHelper.ParseDateTime(reader.ReadElementContentAsString());");
+            sb.AppendLine($"                        result.{propName} = S3XmlEncodingHelper.ReadNullableDateTime(reader);");
         }
         else if (propType.SpecialType == SpecialType.System_Boolean)
         {
@@ -903,6 +944,7 @@ internal static partial class S3XmlGeneratedSerializer
         sb.AppendLine("        else writer.WriteStartElement(tag, ns);");
         sb.AppendLine("        if (obj.ContentType != null) writer.WriteElementString(\"ContentType\", obj.ContentType);");
         sb.AppendLine("        if (obj.ETag != null) writer.WriteElementString(\"ETag\", obj.ETag);");
+        sb.AppendLine("        if (obj.Checksum != null) Write_ObjectChecksum(writer, obj.Checksum, urlEncodeListingValues, \"Checksum\", string.Empty);");
         sb.AppendLine("        writer.WriteElementString(\"LastModified\", S3XmlEncodingHelper.FormatDateTime(obj.LastModified));");
         sb.AppendLine("        if (obj.UserMetadataEntries != null && obj.UserMetadataEntries.Length > 0)");
         sb.AppendLine("        {");
@@ -940,9 +982,10 @@ internal static partial class S3XmlGeneratedSerializer
         sb.AppendLine("                {");
         sb.AppendLine("                    case \"ContentType\": result.ContentType = reader.ReadElementContentAsString(); break;");
         sb.AppendLine("                    case \"ETag\": result.ETag = reader.ReadElementContentAsString(); break;");
+        sb.AppendLine("                    case \"Checksum\": result.Checksum = Read_ObjectChecksum(reader); break;");
         sb.AppendLine("                    case \"LastModified\": result.LastModified = S3XmlEncodingHelper.ParseDateTime(reader.ReadElementContentAsString()); break;");
         sb.AppendLine("                    case \"UserMetadata\":");
-        sb.AppendLine("                        var entries = new System.Collections.Generic.List<FileSystemStorageBackend.MetadataEntry>();");
+        sb.AppendLine("                        var entries = new System.Collections.Generic.List<MetadataEntry>();");
         sb.AppendLine("                        if (!reader.IsEmptyElement)");
         sb.AppendLine("                        {");
         sb.AppendLine("                            reader.ReadStartElement();");
@@ -950,7 +993,7 @@ internal static partial class S3XmlGeneratedSerializer
         sb.AppendLine("                            {");
         sb.AppendLine("                                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == \"Entry\")");
         sb.AppendLine("                                {");
-        sb.AppendLine("                                    var e = new FileSystemStorageBackend.MetadataEntry();");
+        sb.AppendLine("                                    var e = new MetadataEntry();");
         sb.AppendLine("                                    if (reader.HasAttributes && reader.MoveToAttribute(\"Key\"))");
         sb.AppendLine("                                    {");
         sb.AppendLine("                                        e.Key = reader.Value;");
@@ -1147,3 +1190,4 @@ internal static partial class S3XmlGeneratedSerializer
     }");
     }
 }
+

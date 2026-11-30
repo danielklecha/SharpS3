@@ -15,6 +15,23 @@ using SharpS3.Streams;
 public class Sha256PayloadVerifyingStreamTests
 {
     [TestMethod]
+    public void Sha256PayloadVerifyingStream_RejectsNonHexHashWithMatchingLowBytes()
+    {
+        byte[] data = Encoding.UTF8.GetBytes("payload");
+        using var sha = SHA256.Create();
+        string hash = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+        string malformedHash = ((char)(hash[0] + 0x100)) + hash.Substring(1);
+        using var inner = new MemoryStream(data);
+        using var stream = new Sha256PayloadVerifyingStream(inner, malformedHash);
+        byte[] buffer = new byte[data.Length];
+        stream.Read(buffer, 0, buffer.Length).Should().Be(data.Length);
+
+        Action verify = () => stream.Verify();
+        verify.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.XAmzContentSHA256Mismatch);
+    }
+
+    [TestMethod]
     public async Task Sha256PayloadVerifyingStream_AutoVerifiesOnEof()
     {
         byte[] data = Encoding.UTF8.GetBytes("PayloadToVerify");
@@ -31,6 +48,28 @@ public class Sha256PayloadVerifyingStreamTests
 
         var ex = await act.Should().ThrowAsync<S3Exception>();
         ex.Which.Error.Code.Should().Be(ErrorCode.XAmzContentSHA256Mismatch);
+    }
+
+    [TestMethod]
+    public async Task Sha256PayloadVerifyingStream_AsyncByteArray_ValidData_VerifiesOnEof()
+    {
+        byte[] data = Encoding.UTF8.GetBytes("Valid async byte-array payload");
+        using var sha = SHA256.Create();
+        string expectedHash = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+        using var inner = new MemoryStream(data);
+        using var stream = new Sha256PayloadVerifyingStream(inner, expectedHash);
+        byte[] buffer = new byte[7];
+        int total = 0;
+        int read;
+
+        while ((read = await stream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+        }
+
+        total.Should().Be(data.Length);
+        stream.BytesRead.Should().Be(data.Length);
+        stream.Verify();
     }
 
     [TestMethod]

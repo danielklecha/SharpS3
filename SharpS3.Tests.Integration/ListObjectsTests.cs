@@ -47,7 +47,7 @@ public class ListObjectsTests : SharpS3IntegrationTestBase
 
         async Task<HttpResponseMessage> Handler(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var server = new SharpS3Server();
+            var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
             serverRequest = await ReceiveServerRequestAsync(server, request, cancellationToken);
 
             string xml = ResponseSerializationContext.Run(2, false, false, () => SerializationHelper.SerializeXml(expectedResult, true));

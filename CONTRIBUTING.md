@@ -25,7 +25,7 @@ The solution is divided into the following projects:
 - **[`SharpS3`](SharpS3)**: The core Amazon S3 protocol library, containing client (`ISharpS3Client`) and server (`ISharpS3Server`) implementations, request dispatcher (`S3RequestDispatcher`), storage backends (`IS3StorageBackend`), models, and protocol serialization (targets `netstandard2.0` and `net10.0`).
 - **[`SharpS3.Generators`](SharpS3.Generators)**: Roslyn incremental source generators (`IIncrementalGenerator`) that produce compile-time XML serialization and deserialization routines, ensuring zero-reflection NativeAOT and trimming compatibility (targets `netstandard2.0`).
 - **[`SharpS3.Generators.Tests.Unit`](SharpS3.Generators.Tests.Unit)**: Unit tests for verifying source generator output and behavior.
-- **[`SharpS3.Tests.Unit`](SharpS3.Tests.Unit)** & **[`SharpS3.Tests.Integration`](SharpS3.Tests.Integration)**: Comprehensive test suites for protocol serialization, authentication (SigV4/SigV2), storage backends, and end-to-end client/server workflows.
+- **[`SharpS3.Tests.Unit`](SharpS3.Tests.Unit)** & **[`SharpS3.Tests.Integration`](SharpS3.Tests.Integration)**: Comprehensive test suites for protocol serialization, SigV4 authentication, storage backends, and end-to-end client/server workflows.
 
 ## How to Contribute
 
@@ -54,6 +54,10 @@ dotnet test --configuration Release /p:CollectCoverage=true /p:CoverletOutput=Te
 ```
 
 Please ensure all tests pass before submitting a pull request.
+
+The filesystem cross-volume test is inconclusive unless `SHARPS3_TEST_ALTERNATE_VOLUME` points to a writable
+directory on a different filesystem from the system temporary directory. The test creates and removes a uniquely
+named directory there.
 
 ### Code Coverage
 

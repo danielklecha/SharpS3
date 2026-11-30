@@ -16,6 +16,7 @@ using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Serialization;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 
 public partial class S3RequestDispatcherTests
 {
@@ -43,7 +44,7 @@ public partial class S3RequestDispatcherTests
     public async Task DispatchAsync_InvalidRequestType_ThrowsArgumentException()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
 
         var dummyMock = new DummyGenericRequest();
         var act = async () => await dispatcher.DispatchAsync(dummyMock);
@@ -77,7 +78,7 @@ public partial class S3RequestDispatcherTests
     public async Task PreRequestHandler_And_AuthenticatedRequestHandler_Hooks()
     {
         var backend = new InMemoryStorageBackend();
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
 
         bool preRun = false;
         settings.PreRequestHandler = req =>
@@ -139,7 +140,7 @@ public partial class S3RequestDispatcherTests
 
         var backend = new InMemoryStorageBackend();
         var telemetrySettings = new S3ServerTelemetrySettings();
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         using var telemetry = new S3ServerTelemetry(telemetrySettings, () => settings, () => true);
 
         // 1. AuthenticatedRequestHandler hook with telemetry
@@ -228,7 +229,7 @@ public partial class S3RequestDispatcherTests
     public async Task CORS_And_Standard_Headers_Emitted()
     {
         var backend = new InMemoryStorageBackend();
-        var settings = new SharpS3Settings { EmitCorsHeaders = true };
+        var settings = new SharpS3Settings { EnableSignatures = false, EmitCorsHeaders = true  };
         var dispatcher = new S3RequestDispatcher(backend, settings);
 
         var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
@@ -252,7 +253,7 @@ public partial class S3RequestDispatcherTests
     public async Task Service_And_Bucket_Listing_Operations()
     {
         var backend = new InMemoryStorageBackend();
-        var dispatcher = new S3RequestDispatcher(backend);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
 
         // ServiceExists
         var reqService = BuildComprehensiveRequest("HEAD", "/");
@@ -316,15 +317,17 @@ public partial class S3RequestDispatcherTests
     public async Task Bucket_Configuration_Operations_Acl_Tags_Versioning_Website_Logging()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("cfg-bucket", null);
-        var dispatcher = new S3RequestDispatcher(backend);
+        await backend.CreateBucketService!.CreateBucketAsync("cfg-bucket", null);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
 
         // ACL: Read, Write (no body), Write (with XML), Delete
         var reqReadAcl = BuildComprehensiveRequest("GET", "/cfg-bucket", new() { ["acl"] = "" });
         (await dispatcher.DispatchAsync(reqReadAcl)).StatusCode.Should().Be(200);
 
+        // An ACL write must carry a body or ACL headers; an empty write must not wipe grants.
         var reqWriteAclEmpty = BuildComprehensiveRequest("PUT", "/cfg-bucket", new() { ["acl"] = "" });
-        (await dispatcher.DispatchAsync(reqWriteAclEmpty)).StatusCode.Should().Be(200);
+        (await FluentActions.Awaiting(() => dispatcher.DispatchAsync(reqWriteAclEmpty)).Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.MissingSecurityHeader);
 
         string aclXml = "<AccessControlPolicy><Owner><ID>owner1</ID><DisplayName>Owner</DisplayName></Owner></AccessControlPolicy>";
         using var aclStream = StringToStream(aclXml);
@@ -381,8 +384,8 @@ public partial class S3RequestDispatcherTests
     public async Task Object_CRUD_Range_Copy_DeleteMultiple_And_Metadata()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("obj-bucket", null);
-        var dispatcher = new S3RequestDispatcher(backend);
+        await backend.CreateBucketService!.CreateBucketAsync("obj-bucket", null);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
 
         // ObjectExists (not found -> 404)
         var reqHeadNotFound = BuildComprehensiveRequest("HEAD", "/obj-bucket/hello.txt");
@@ -465,13 +468,28 @@ public partial class S3RequestDispatcherTests
     }
 
     [TestMethod]
+    public async Task ObjectWriteRetention_InvalidDate_ReturnsMalformedXmlWithoutChangingRetention()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketService!.CreateBucketAsync("retention-bucket", null);
+        using var data = new MemoryStream(new byte[] { 1 });
+        await backend.PutObjectService!.PutObjectAsync("retention-bucket", "item", data, 1, "application/octet-stream");
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        using var body = StringToStream("<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>invalid</RetainUntilDate></Retention>");
+        var request = BuildComprehensiveRequest("PUT", "/retention-bucket/item", new() { ["retention"] = "" }, body: body);
+
+        Func<Task> dispatch = async () => await dispatcher.DispatchAsync(request);
+        (await dispatch.Should().ThrowAsync<S3Exception>()).Which.Error!.Code.Should().Be(ErrorCode.MalformedXML);
+    }
+
+    [TestMethod]
     public async Task Object_Acl_Tags_LegalHold_Retention_Restore_Select()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("misc-bucket", null);
+        await backend.CreateBucketService!.CreateBucketAsync("misc-bucket", null);
         using var data = new MemoryStream(new byte[] { 1, 2, 3 });
-        await backend.PutObjectAsync("misc-bucket", "item.bin", data, 3, "application/octet-stream");
-        var dispatcher = new S3RequestDispatcher(backend);
+        await backend.PutObjectService!.PutObjectAsync("misc-bucket", "item.bin", data, 3, "application/octet-stream");
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
 
         // Object ACL: Read, Write, Delete
         var reqGetAcl = BuildComprehensiveRequest("GET", "/misc-bucket/item.bin", new() { ["acl"] = "" });
@@ -501,38 +519,41 @@ public partial class S3RequestDispatcherTests
         string lhXml = "<LegalHold><Status>ON</Status></LegalHold>";
         using var lhStream = StringToStream(lhXml);
         var reqPutLh = BuildComprehensiveRequest("PUT", "/misc-bucket/item.bin", new() { ["legal-hold"] = "" }, body: lhStream);
-        (await dispatcher.DispatchAsync(reqPutLh)).StatusCode.Should().Be(200);
+        (await new Func<Task>(() => dispatcher.DispatchAsync(reqPutLh)).Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
 
         var reqGetLh = BuildComprehensiveRequest("GET", "/misc-bucket/item.bin", new() { ["legal-hold"] = "" });
-        (await dispatcher.DispatchAsync(reqGetLh)).StatusCode.Should().Be(200);
+        (await new Func<Task>(() => dispatcher.DispatchAsync(reqGetLh)).Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
 
         // Retention: Write, Read
         string retXml = "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>2030-01-01T00:00:00Z</RetainUntilDate></Retention>";
         using var retStream = StringToStream(retXml);
         var reqPutRet = BuildComprehensiveRequest("PUT", "/misc-bucket/item.bin", new() { ["retention"] = "" }, body: retStream);
-        (await dispatcher.DispatchAsync(reqPutRet)).StatusCode.Should().Be(200);
+        (await new Func<Task>(() => dispatcher.DispatchAsync(reqPutRet)).Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
 
         var reqGetRet = BuildComprehensiveRequest("GET", "/misc-bucket/item.bin", new() { ["retention"] = "" });
-        (await dispatcher.DispatchAsync(reqGetRet)).StatusCode.Should().Be(200);
+        (await new Func<Task>(() => dispatcher.DispatchAsync(reqGetRet)).Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
 
         // Restore: Post
         string restXml = "<RestoreRequest><Days>5</Days><GlacierJobParameters><Tier>Standard</Tier></GlacierJobParameters></RestoreRequest>";
         using var restStream = StringToStream(restXml);
         var reqRestore = BuildComprehensiveRequest("POST", "/misc-bucket/item.bin", new() { ["restore"] = "" }, body: restStream);
-        var respRestore = await dispatcher.DispatchAsync(reqRestore);
-        (respRestore.StatusCode == 200 || respRestore.StatusCode == 202).Should().BeTrue();
+        var restoreAct = async () => await dispatcher.DispatchAsync(reqRestore);
+        (await restoreAct.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NotImplemented);
 
         // SelectContent: Post
         var reqSelect = BuildComprehensiveRequest("POST", "/misc-bucket/item.bin", new() { ["select"] = "", ["select-type"] = "2" });
-        (await dispatcher.DispatchAsync(reqSelect)).StatusCode.Should().Be(200);
+        var selectAct = async () => await dispatcher.DispatchAsync(reqSelect);
+        (await selectAct.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NotImplemented);
     }
 
     [TestMethod]
     public async Task Multipart_Uploads_Full_Workflow()
     {
         var backend = new InMemoryStorageBackend();
-        await backend.CreateBucketAsync("multi-bucket", null);
-        var dispatcher = new S3RequestDispatcher(backend);
+        await backend.CreateBucketService!.CreateBucketAsync("multi-bucket", null);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
 
         // 1. CreateMultipartUpload
         var reqInit = BuildComprehensiveRequest("POST", "/multi-bucket/large.bin", new() { ["uploads"] = "" });
@@ -558,7 +579,7 @@ public partial class S3RequestDispatcherTests
 
         // 3. UploadPartCopy from another object
         using var copySrcData = new MemoryStream(new byte[] { 10, 20, 30 });
-        await backend.PutObjectAsync("multi-bucket", "source.bin", copySrcData, 3, "application/octet-stream");
+        await backend.PutObjectService!.PutObjectAsync("multi-bucket", "source.bin", copySrcData, 3, "application/octet-stream");
 
         var copyPartHeaders = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
@@ -596,6 +617,7 @@ public partial class S3RequestDispatcherTests
         var backend = new InMemoryStorageBackend();
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             OperationLimits = new OperationLimitsSettings { MaxPutObjectSize = 10 }
         };
         var dispatcher = new S3RequestDispatcher(backend, settings);
@@ -619,13 +641,13 @@ public partial class S3RequestDispatcherTests
         {
             ["content-length"] = new[] { "100" }
         };
-        var reqTooLarge = BuildComprehensiveRequest("PUT", "/b/huge.bin", headers: headersTooLarge);
+        var reqTooLarge = BuildComprehensiveRequest("PUT", "/validbucket/huge.bin", headers: headersTooLarge);
         var actTooLarge = async () => await dispatcher.DispatchAsync(reqTooLarge);
         (await actTooLarge.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.EntityTooLarge);
 
         // ObjectCopy with missing source throws InvalidRequest
-        var reqInvalidCopy = BuildComprehensiveRequest("PUT", "/b/dest.bin");
+        var reqInvalidCopy = BuildComprehensiveRequest("PUT", "/validbucket/dest.bin");
         reqInvalidCopy.RequestType = S3RequestType.ObjectCopy;
         var actInvalidCopy = async () => await dispatcher.DispatchAsync(reqInvalidCopy);
         (await actInvalidCopy.Should().ThrowAsync<S3Exception>())
@@ -633,13 +655,13 @@ public partial class S3RequestDispatcherTests
 
         // Malformed XML payload throws MalformedXML
         using var badXmlStream = StringToStream("<<<not xml>>>");
-        var reqBadXml = BuildComprehensiveRequest("PUT", "/b", new() { ["tagging"] = "" }, body: badXmlStream);
+        var reqBadXml = BuildComprehensiveRequest("PUT", "/validbucket", new() { ["tagging"] = "" }, body: badXmlStream);
         var actBadXml = async () => await dispatcher.DispatchAsync(reqBadXml);
         (await actBadXml.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.MalformedXML);
 
         // DefaultRequestHandler handles unknown requests
-        var reqUnknown = BuildComprehensiveRequest("OPTIONS", "/b/custom");
+        var reqUnknown = BuildComprehensiveRequest("OPTIONS", "/validbucket/custom");
         reqUnknown.RequestType = S3RequestType.Unknown;
 
         // Without DefaultRequestHandler -> throws InvalidRequest
@@ -658,3 +680,6 @@ public partial class S3RequestDispatcherTests
             .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
     }
 }
+
+
+

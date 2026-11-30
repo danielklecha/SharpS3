@@ -2,6 +2,7 @@ namespace SharpS3.Tests.Unit;
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading.Tasks;
 using FluentAssertions;
@@ -12,6 +13,7 @@ using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 
 public partial class S3RequestDispatcherTests
 {
@@ -23,7 +25,7 @@ public partial class S3RequestDispatcherTests
     public void Setup()
     {
         _backend = new InMemoryStorageBackend();
-        _settings = new SharpS3Settings();
+        _settings = new SharpS3Settings { EnableSignatures = false };
         _dispatcher = new S3RequestDispatcher(_backend, _settings);
     }
 
@@ -101,7 +103,18 @@ public partial class S3RequestDispatcherTests
             "GET",
             "/bucket",
             new Dictionary<string, string>(),
-            new Dictionary<string, string[]> { ["authorization"] = new[] { "AWS4-HMAC-SHA256 Credential=bad/..." } },
+            new Dictionary<string, string[]>
+            {
+                ["host"] = new[] { "localhost" },
+                ["x-amz-date"] = new[]
+                {
+                    DateTime.UtcNow.ToString(Constants.AmazonTimestampFormatCompact, CultureInfo.InvariantCulture)
+                },
+                ["authorization"] = new[]
+                {
+                    $"AWS4-HMAC-SHA256 Credential=bad/{DateTime.UtcNow:yyyyMMdd}/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-date,Signature=bad"
+                }
+            },
             Stream.Null
         );
         reqInvalidSig.RequestType = S3RequestType.BucketExists;
@@ -120,7 +133,7 @@ public partial class S3RequestDispatcherTests
         );
         reqPreAbort.RequestType = S3RequestType.BucketExists;
         reqPreAbort.Bucket = "bucket";
-        reqPreAbort.IsSignatureValidated = true;
+        TestAuth.Authenticate(reqPreAbort);
 
         var respPre = await dispatcher.DispatchAsync(reqPreAbort);
         respPre.StatusCode.Should().Be(418);
@@ -131,6 +144,7 @@ public partial class S3RequestDispatcherTests
     {
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             DefaultRequestHandler = req => Task.FromResult<S3ServerResponse?>(new S3ServerResponse { StatusCode = 204 })
         };
 
@@ -148,3 +162,4 @@ public partial class S3RequestDispatcherTests
             .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
     }
 }
+

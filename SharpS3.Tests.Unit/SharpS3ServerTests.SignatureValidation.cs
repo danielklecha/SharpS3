@@ -20,6 +20,7 @@ using SharpS3.Dispatch;
 using SharpS3.Extensions;
 using SharpS3.Models;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 
 public partial class SharpS3ServerTests
 {
@@ -45,7 +46,7 @@ public partial class SharpS3ServerTests
         settings.Credentials[AltAccessKey] = AltSecretKey;
 
         var server = new SharpS3Server(settings);
-        var dispatcher = new S3RequestDispatcher(_Backend);
+        var dispatcher = new S3RequestDispatcher(_Backend, TestSharpS3Settings.Unsigned());
         _Handler = new SharpS3TestHttpHandler(server, dispatcher);
     }
 
@@ -113,6 +114,7 @@ public partial class SharpS3ServerTests
     {
         var settings = new SharpS3Settings();
         settings.Credentials[AccessKey] = SecretKey;
+        settings.AllowUnsignedPayloads = true;
 
         byte[] payload = Encoding.UTF8.GetBytes("Hello S3 Payload Verification!");
         string payloadHash = AwsSignatureV4.Sha256Hex(payload);
@@ -159,6 +161,7 @@ public partial class SharpS3ServerTests
     {
         var settings = new SharpS3Settings();
         settings.Credentials[AccessKey] = SecretKey;
+        settings.AllowUnsignedPayloads = true;
 
         string timestamp = DateTime.UtcNow.ToString(Constants.AmazonTimestampFormatCompact);
         const string streamingTrailerLiteral = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
@@ -198,3 +201,4 @@ public partial class SharpS3ServerTests
 
     #endregion
 }
+

@@ -178,6 +178,11 @@ namespace SharpS3.Models
         [XmlEnum(Name = "InvalidBucketState")]
         InvalidBucketState,
 
+        /// <summary>Object Lock configuration was not found.</summary>
+        [EnumMember(Value = "ObjectLockConfigurationNotFoundError")]
+        [XmlEnum(Name = "ObjectLockConfigurationNotFoundError")]
+        ObjectLockConfigurationNotFoundError,
+
         /// <summary>
         /// The Content-MD5 you specified is not valid.
         /// </summary>

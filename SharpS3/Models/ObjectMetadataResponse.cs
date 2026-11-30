@@ -24,6 +24,11 @@ public class ObjectMetadataResponse
     public string? ETag { get; set; }
 
     /// <summary>
+    /// Gets or sets the version identifier returned by S3, if versioning is enabled.
+    /// </summary>
+    public string? VersionId { get; set; }
+
+    /// <summary>
     /// Gets or sets the date and time when the object was last modified.
     /// </summary>
     public DateTimeOffset? LastModified { get; set; }

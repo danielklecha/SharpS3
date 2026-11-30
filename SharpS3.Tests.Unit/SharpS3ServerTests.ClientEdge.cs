@@ -20,25 +20,25 @@ public partial class SharpS3ServerTests
     [TestMethod]
     public async Task SharpS3Server_ReceiveRequest_Convenience_Methods()
     {
-        var server = new SharpS3Server();
+        var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
-        var getReq = await server.ReceiveGetRequestAsync("/b/k");
+        var getReq = await server.ReceiveGetRequestAsync("/validbucket/k");
         getReq.HttpMethod.Should().Be("GET");
-        getReq.Bucket.Should().Be("b");
+        getReq.Bucket.Should().Be("validbucket");
         getReq.Key.Should().Be("k");
 
-        var headReq = await server.ReceiveHeadRequestAsync("/b/k");
+        var headReq = await server.ReceiveHeadRequestAsync("/validbucket/k");
         headReq.HttpMethod.Should().Be("HEAD");
 
         using var putStream = new MemoryStream(new byte[] { 1, 2, 3 });
-        var putReq = await server.ReceivePutRequestAsync("/b/k", putStream);
+        var putReq = await server.ReceivePutRequestAsync("/validbucket/k", putStream);
         putReq.HttpMethod.Should().Be("PUT");
 
         using var postStream = new MemoryStream(new byte[] { 4, 5, 6 });
-        var postReq = await server.ReceivePostRequestAsync("/b/k", postStream);
+        var postReq = await server.ReceivePostRequestAsync("/validbucket/k", postStream);
         postReq.HttpMethod.Should().Be("POST");
 
-        var delReq = await server.ReceiveDeleteRequestAsync("/b/k");
+        var delReq = await server.ReceiveDeleteRequestAsync("/validbucket/k");
         delReq.HttpMethod.Should().Be("DELETE");
     }
 
@@ -57,13 +57,17 @@ public partial class SharpS3ServerTests
         await act.Should().ThrowAsync<S3Exception>();
 
         // 2. RouteSuffixRangesToReadRange = false
-        var settingsNoSuffix = new SharpS3Settings { RouteSuffixRangesToReadRange = false };
+        var settingsNoSuffix = new SharpS3Settings
+        {
+            EnableSignatures = false,
+            RouteSuffixRangesToReadRange = false
+        };
         var serverNoSuffix = new SharpS3Server(settingsNoSuffix);
         var suffixHeaders = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
             ["range"] = new[] { "bytes=-200" }
         };
-        var req = await serverNoSuffix.ReceiveRequestAsync("GET", "/b/k", headers: suffixHeaders);
+        var req = await serverNoSuffix.ReceiveRequestAsync("GET", "/validbucket/k", headers: suffixHeaders);
         req.RequestType.Should().Be(S3RequestType.ObjectRead);
     }
 
@@ -221,7 +225,7 @@ public partial class SharpS3ServerTests
     public async Task SharpS3Server_ReceiveRequest_ParseStage_Catch_WhenExceptionThrown()
     {
         var server = new SharpS3Server();
-        var act = async () => await server.ReceiveRequestAsync(null!, "/b/k");
+        var act = async () => await server.ReceiveRequestAsync(null!, "/validbucket/k");
         await act.Should().ThrowAsync<ArgumentNullException>();
     }
 
@@ -239,11 +243,12 @@ public partial class SharpS3ServerTests
 
         var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
+            ["host"] = new[] { "localhost" },
             ["authorization"] = new[] { "AWS4-HMAC-SHA256 Credential=key/20261117/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=invalid" },
             ["x-amz-date"] = new[] { "20261117T000000Z" }
         };
 
-        var act = async () => await server.ReceiveRequestAsync("GET", "/b/k", headers: headers);
+        var act = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", headers: headers);
         (await act.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
     }
@@ -255,7 +260,7 @@ public partial class SharpS3ServerTests
         settings.Credentials["validkey"] = "validsecret";
 
         // 1. Direct call to ValidateSignatureAsync with S3SignatureVersion.Unknown
-        var req = new S3Request("GET", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null, settings)
+        var req = new S3Request("GET", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null, settings)
         {
             AccessKey = "validkey",
             Signature = "somedummysig",
@@ -267,7 +272,7 @@ public partial class SharpS3ServerTests
 
         var act = async () => await SharpS3Server.ValidateSignatureAsync(req, settings, rt, CancellationToken.None);
         (await act.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
+            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
 
         rt.SignatureOutcome.Should().Be(S3ServerTelemetryNames.OutcomeUnsupported);
 
@@ -278,8 +283,9 @@ public partial class SharpS3ServerTests
             ["AWSAccessKeyId"] = "validkey",
             ["Signature"] = "somedummysig"
         };
-        var actReceive = async () => await server.ReceiveRequestAsync("GET", "/b/k", queryParameters: queryParams);
+        var actReceive = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", queryParameters: queryParams);
         (await actReceive.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
+            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
     }
 }
+

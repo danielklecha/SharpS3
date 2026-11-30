@@ -42,6 +42,14 @@ namespace SharpS3.Models
         [XmlElement(ElementName = "ChecksumCRC32C")]
         public string ChecksumCRC32C { get; set; } = null!;
 
+        /// <summary>Checksum from CRC64NVME.</summary>
+        [XmlElement(ElementName = "ChecksumCRC64NVME")]
+        public string? ChecksumCRC64NVME { get; set; }
+
+        /// <summary>Multipart checksum type.</summary>
+        [XmlElement(ElementName = "ChecksumType")]
+        public string? ChecksumType { get; set; }
+
         /// <summary>
         /// Checksum from SHA1.
         /// </summary>
@@ -63,6 +71,12 @@ namespace SharpS3.Models
             get => _ETag;
             set => _ETag = ETagHelper.FormatETag(value)!;
         }
+
+        /// <summary>
+        /// Version ID of the completed object.
+        /// </summary>
+        [XmlElement(ElementName = "VersionId")]
+        public string? VersionId { get; set; }
 
         #endregion
 

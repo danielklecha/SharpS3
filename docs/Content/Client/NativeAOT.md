@@ -10,6 +10,8 @@ Traditional XML serializers in .NET (`System.Xml.Serialization.XmlSerializer`) r
 
 SharpS3 completely eliminates runtime reflection through compile-time Roslyn source generators (`SharpS3.Generators`). All XML serialization and deserialization methods are generated at build time into strongly-typed C# code.
 
+Invalid XML date-time values cause deserialization to fail instead of being replaced with the current time. `SerializationHelper.CopyObject` propagates serialization failures; it returns null only when its input is null.
+
 ---
 
 ## 2. Enabling Native AOT in Your Project

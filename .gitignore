@@ -250,11 +250,8 @@ paket-files/
 # JetBrains Rider
 .idea/
 *.sln.iml
-/SharpIpp.Tests/appsettings.json
 *.bak
-/SharpIppServerExample/jobs
-/SharpIpp.Tests.Unit/coverage.json
-/SharpIpp.Generators.Tests.Unit/coverage.json
+**/coverage.json
 
 # Signing and secrets
 secrets/
@@ -266,6 +263,7 @@ secrets/
 [Cc]overage[Rr]esults*/
 **/[Cc]overage[Rr]esults/
 coverage.cobertura.xml
+coverage.unit.xml
 coverage.json
 coverage.info
 *.coverage

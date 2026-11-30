@@ -11,7 +11,7 @@ Each request processed by `SharpS3Server` and `S3RequestDispatcher` generates an
 | Stage Name | Description |
 |---|---|
 | `StageParse` | Header decoding, query string parsing, URL normalization, and `S3Request` initialization. |
-| `StageSignatureValidation` | SigV4 / SigV2 authorization header parsing, key derivation, and HMAC calculation. |
+| `StageSignatureValidation` | SigV4 authorization header or presigned-query parsing, key derivation, and HMAC calculation. |
 | `StagePreRequest` | Execution of user-defined `PreRequestHandler` hook. |
 | `StageDispatch` | Operation matching and routing. |
 | `StageStorage` | Execution of `IS3StorageBackend` physical operations (disk I/O, streams). |

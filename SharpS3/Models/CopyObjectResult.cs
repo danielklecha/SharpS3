@@ -59,6 +59,12 @@ namespace SharpS3.Models
         public string ChecksumSHA1 { get; set; } = null!;
 
         /// <summary>
+        /// Version ID of the copied object.
+        /// </summary>
+        [XmlElement(ElementName = "VersionId")]
+        public string? VersionId { get; set; }
+
+        /// <summary>
         /// SHA256 checksum, base64-encoded.  Omitted when null or empty (the default).
         /// </summary>
         [XmlElement(ElementName = "ChecksumSHA256")]

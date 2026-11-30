@@ -66,7 +66,7 @@ public partial class SharpS3ServerTests
         {
             ["authorization"] = new[] { "MALFORMED-AUTH" }
         };
-        var reqNoKey = CreateTestRequest("GET", "/b/k", headers: headersNoKey);
+        var reqNoKey = CreateTestRequest("GET", "/validbucket/k", headers: headersNoKey);
         reqNoKey.Signature = "dummy-sig";
         var actNoKey = async () => await SharpS3Server.ValidateSignatureAsync(reqNoKey, settings, null, default);
         (await actNoKey.Should().ThrowAsync<S3Exception>())
@@ -75,131 +75,36 @@ public partial class SharpS3ServerTests
         // Access key not in Credentials and no GetSecretKeyAsync
         var headersWithKey = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
-            ["authorization"] = new[] { "AWS ghostkey:sig" }
+            ["authorization"] = new[] { "AWS4-HMAC-SHA256 Credential=ghostkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=invalidsig" }
         };
-        var reqUnknownKey = CreateTestRequest("GET", "/b/k", headers: headersWithKey);
+        var reqUnknownKey = CreateTestRequest("GET", "/validbucket/k", headers: headersWithKey);
         var actUnknownKey = async () => await SharpS3Server.ValidateSignatureAsync(reqUnknownKey, settings, null, default);
         (await actUnknownKey.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidAccessKeyId);
 
         // GetSecretKeyAsync returns null
         settings.GetSecretKeyAsync = k => Task.FromResult<string?>(null);
         var actSecretNull = async () => await SharpS3Server.ValidateSignatureAsync(reqUnknownKey, settings, null, default);
         (await actSecretNull.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidAccessKeyId);
     }
 
     [TestMethod]
-    public async Task ValidateSignature_SigV2_Disabled_And_Enabled_Scenarios()
+    public async Task ValidateSignature_SigV2_IsRejected()
     {
-        var settings = new SharpS3Settings
-        {
-            EnableSignatures = true,
-            EnableSignatureV2 = false
-        };
+        var settings = new SharpS3Settings { EnableSignatures = true };
         settings.Credentials["myaccess"] = "mysecret";
-
-        var headersV2 = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+        var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
             ["authorization"] = new[] { "AWS myaccess:invalidsig" },
             ["date"] = new[] { "Sun, 06 Nov 1994 08:49:37 GMT" }
         };
-        var reqV2 = CreateTestRequest("GET", "/b/k", headers: headersV2);
 
-        // SigV2 disabled throws SignatureDoesNotMatch
-        var actDisabled = async () => await SharpS3Server.ValidateSignatureAsync(reqV2, settings, null, default);
-        (await actDisabled.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+        Action act = () => CreateTestRequest("GET", "/validbucket/k", headers: headers);
 
-        // Enable SigV2
-        settings.EnableSignatureV2 = true;
-
-        // Signature mismatch
-        var actMismatch = async () => await SharpS3Server.ValidateSignatureAsync(reqV2, settings, null, default);
-        (await actMismatch.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
-
-        // Correct SigV2 Header signature
-        string correctSig = AwsSignatureV2.CalculateHeaderSignature(
-            reqV2.HttpMethod,
-            reqV2.RawPath,
-            reqV2.Bucket,
-            reqV2.RequestStyle,
-            reqV2.Headers,
-            reqV2.QueryParameters,
-            "mysecret");
-
-        var headersV2Valid = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["authorization"] = new[] { $"AWS myaccess:{correctSig}" },
-            ["date"] = new[] { "Sun, 06 Nov 1994 08:49:37 GMT" }
-        };
-        var reqV2Valid = CreateTestRequest("GET", "/b/k", headers: headersV2Valid);
-        await SharpS3Server.ValidateSignatureAsync(reqV2Valid, settings, null, default);
-    }
-
-    [TestMethod]
-    public async Task ValidateSignature_SigV2_PresignedUrl_Scenarios()
-    {
-        var settings = new SharpS3Settings
-        {
-            EnableSignatures = true,
-            EnableSignatureV2 = true
-        };
-        settings.Credentials["myaccess"] = "mysecret";
-
-        // Expired presigned URL
-        var queryExpired = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["AWSAccessKeyId"] = "myaccess",
-            ["Expires"] = "1000",
-            ["Signature"] = "dummy"
-        };
-        var reqExpired = CreateTestRequest("GET", "/b/k", query: queryExpired);
-        var actExpired = async () => await SharpS3Server.ValidateSignatureAsync(reqExpired, settings, null, default);
-        (await actExpired.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
-
-        // Non-integer expires
-        var queryBadExpires = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["AWSAccessKeyId"] = "myaccess",
-            ["Expires"] = "not-a-number",
-            ["Signature"] = "dummy"
-        };
-        var reqBadExpires = CreateTestRequest("GET", "/b/k", query: queryBadExpires);
-        var actBadExpires = async () => await SharpS3Server.ValidateSignatureAsync(reqBadExpires, settings, null, default);
-        (await actBadExpires.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
-
-        // Valid future presigned URL
-        long futureExpires = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600;
-        var queryValid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["AWSAccessKeyId"] = "myaccess",
-            ["Expires"] = futureExpires.ToString()
-        };
-        var reqForSig = CreateTestRequest("GET", "/b/k", query: queryValid);
-        string expectedSig = AwsSignatureV2.CalculateSignedUrlSignature(
-            "GET",
-            "/b/k",
-            "b",
-            S3RequestStyle.PathStyle,
-            reqForSig.Headers,
-            queryValid,
-            futureExpires,
-            "mysecret");
-
-        queryValid["Signature"] = expectedSig;
-        var reqValid = CreateTestRequest("GET", "/b/k", query: queryValid);
-        await SharpS3Server.ValidateSignatureAsync(reqValid, settings, null, default);
-
-        // Signature mismatch
-        queryValid["Signature"] = "mismatch";
-        var reqMismatch = CreateTestRequest("GET", "/b/k", query: queryValid);
-        var actMismatch = async () => await SharpS3Server.ValidateSignatureAsync(reqMismatch, settings, null, default);
-        (await actMismatch.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+        await Task.CompletedTask;
+        act.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
     }
 
     [TestMethod]
@@ -207,7 +112,8 @@ public partial class SharpS3ServerTests
     {
         var settings = new SharpS3Settings
         {
-            EnableSignatures = true
+            EnableSignatures = true,
+            AllowUnsignedPayloads = true
         };
         settings.Credentials["AKIAIOSFODNN7EXAMPLE"] = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 
@@ -297,6 +203,31 @@ public partial class SharpS3ServerTests
         using var trailerBody = new MemoryStream(Encoding.UTF8.GetBytes("0\r\n\r\n"));
         var reqTrailer = CreateTestRequest("PUT", "/testbucket/testkey", headers: trailerHeaders, body: trailerBody);
         await SharpS3Server.ValidateSignatureAsync(reqTrailer, settings, null, default);
+
+        var unsignedStreamHeaders = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["host"] = new[] { "localhost" },
+            ["x-amz-date"] = new[] { timestamp },
+            ["x-amz-content-sha256"] = new[] { "STREAMING-UNSIGNED-PAYLOAD-TRAILER" }
+        };
+        var sigUnsignedStream = new AwsSignatureV4(
+            timestamp,
+            "PUT",
+            "http://localhost/testbucket/testkey",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "us-east-1",
+            "s3",
+            unsignedStreamHeaders,
+            new[] { "host", "x-amz-content-sha256", "x-amz-date" },
+            null,
+            AwsPayloadHashMode.IsStreaming);
+        unsignedStreamHeaders["authorization"] = new[] { sigUnsignedStream.AuthorizationHeader };
+
+        using var unsignedBody = new MemoryStream(Encoding.UTF8.GetBytes("0\r\n\r\n"));
+        var reqUnsignedStream = CreateTestRequest("PUT", "/testbucket/testkey", headers: unsignedStreamHeaders, body: unsignedBody);
+        await SharpS3Server.ValidateSignatureAsync(reqUnsignedStream, settings, null, default);
+        ((AwsChunkedDecodingStream)reqUnsignedStream.BodyStream).Signer.Should().BeNull();
     }
 
     [TestMethod]
@@ -370,3 +301,4 @@ public partial class SharpS3ServerTests
         signer3.Dispose();
     }
 }
+

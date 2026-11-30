@@ -46,6 +46,8 @@
       href: SetBucketLogging.md
     - name: Get-Object
       href: GetObject.md
+    - name: Object-Versions
+      href: ObjectVersions.md
     - name: Put-Object
       href: PutObject.md
     - name: Head-Object

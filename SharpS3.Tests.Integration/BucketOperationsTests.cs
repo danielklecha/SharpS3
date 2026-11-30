@@ -23,7 +23,7 @@ public class BucketOperationsTests : SharpS3IntegrationTestBase
 
         async Task<HttpResponseMessage> Handler(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var server = new SharpS3Server();
+            var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
             serverRequest = await ReceiveServerRequestAsync(server, request, cancellationToken);
             var s3Response = CreateEmptyResponse(200);
             var response = await server.CreateResponseAsync(s3Response, cancellationToken);
@@ -57,7 +57,7 @@ public class BucketOperationsTests : SharpS3IntegrationTestBase
 
         async Task<HttpResponseMessage> Handler(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var server = new SharpS3Server();
+            var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
             serverRequest = await ReceiveServerRequestAsync(server, request, cancellationToken);
             var s3Response = CreateXmlResponse(200, expectedResult);
             var response = await server.CreateResponseAsync(s3Response, cancellationToken);
@@ -88,7 +88,7 @@ public class BucketOperationsTests : SharpS3IntegrationTestBase
 
         async Task<HttpResponseMessage> Handler(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var server = new SharpS3Server();
+            var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
             serverRequest = await ReceiveServerRequestAsync(server, request, cancellationToken);
             var s3Response = CreateEmptyResponse(204);
             var response = await server.CreateResponseAsync(s3Response, cancellationToken);
@@ -111,7 +111,7 @@ public class BucketOperationsTests : SharpS3IntegrationTestBase
 
         async Task<HttpResponseMessage> Handler(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var server = new SharpS3Server();
+            var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
             serverRequest = await ReceiveServerRequestAsync(server, request, cancellationToken);
             var s3Response = CreateEmptyResponse(200);
             var response = await server.CreateResponseAsync(s3Response, cancellationToken);
@@ -135,7 +135,7 @@ public class BucketOperationsTests : SharpS3IntegrationTestBase
 
         async Task<HttpResponseMessage> Handler(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var server = new SharpS3Server();
+            var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
             serverRequest = await ReceiveServerRequestAsync(server, request, cancellationToken);
             var s3Response = CreateEmptyResponse(404);
             var response = await server.CreateResponseAsync(s3Response, cancellationToken);
@@ -160,7 +160,7 @@ public class BucketOperationsTests : SharpS3IntegrationTestBase
 
         async Task<HttpResponseMessage> Handler(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var server = new SharpS3Server();
+            var server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
             serverRequest = await ReceiveServerRequestAsync(server, request, cancellationToken);
             var s3Response = CreateXmlResponse(200, expectedLocation);
             var response = await server.CreateResponseAsync(s3Response, cancellationToken);

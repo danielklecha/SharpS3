@@ -84,7 +84,14 @@ public interface ISharpS3Server
     /// </summary>
     /// <param name="response">Strongly typed S3 response.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>S3ServerResponse ready to be written to the HTTP response.</returns>
+    /// <returns><see cref="S3ServerResponse"/> ready to be written to the HTTP response.</returns>
+    /// <remarks>
+    /// The caller owns the returned <see cref="S3ServerResponse"/> and <strong>must</strong> call
+    /// <see cref="S3ServerResponse.Dispose()"/> (typically via <c>using</c>) after <see cref="S3ServerResponse.BodyStream"/>
+    /// has been fully written to the HTTP client, and on every exception/failure path. Not disposing leaks
+    /// file handles for <see cref="S3RequestType.ObjectRead"/> and <see cref="S3RequestType.ObjectReadRange"/>
+    /// responses whose body stream is an <see cref="SharpS3.Storage.S3ObjectPayload.Stream"/> backed by a file.
+    /// </remarks>
     Task<S3ServerResponse> CreateResponseAsync(
         IS3Response response,
         CancellationToken cancellationToken = default);

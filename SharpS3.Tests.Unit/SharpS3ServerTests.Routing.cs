@@ -240,7 +240,7 @@ public partial class SharpS3ServerTests
     [TestMethod]
     public void VirtualHostedStyle_Hostname_Not_In_BaseDomains_Assumes_Subdomain_Is_Folder()
     {
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { RestrictVirtualHostingToBaseDomains = false };
 
         var headers = new Dictionary<string, string[]>
         {
@@ -298,7 +298,7 @@ public partial class SharpS3ServerTests
     [TestMethod]
     public async Task Server_VerbSpecificMethods_Route_Correctly()
     {
-        ISharpS3Server server = new SharpS3Server();
+        ISharpS3Server server = new SharpS3Server(new SharpS3Settings { EnableSignatures = false });
 
         var getReq = await server.ReceiveGetRequestAsync("/my-bucket/key.txt");
         getReq.RequestType.Should().Be(S3RequestType.ObjectRead);

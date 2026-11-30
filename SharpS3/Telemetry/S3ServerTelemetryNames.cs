@@ -296,7 +296,7 @@ namespace SharpS3
         public const string OutcomeExpired = "expired";
 
         /// <summary>
-        /// Signature outcome: the signature version is disabled (V2 without EnableSignatureV2) or not recognized.
+        /// Signature outcome: the signature version is not supported or not recognized.
         /// </summary>
         public const string OutcomeUnsupported = "unsupported";
 
@@ -401,11 +401,6 @@ namespace SharpS3
         #endregion
 
         #region Signature-Versions
-
-        /// <summary>
-        /// Signature version label for AWS Signature Version 2.
-        /// </summary>
-        public const string SignatureVersion2 = "v2";
 
         /// <summary>
         /// Signature version label for AWS Signature Version 4.

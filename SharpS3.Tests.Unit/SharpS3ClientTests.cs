@@ -19,6 +19,7 @@ using SharpS3.Dispatch;
 using SharpS3.Extensions;
 using SharpS3.Models;
 using SharpS3.Storage;
+using SharpS3.Storage.MemoryStorage;
 
 [TestClass]
 public partial class SharpS3ClientTests
@@ -35,7 +36,7 @@ public partial class SharpS3ClientTests
             EnableSignatures = false // Allows anonymous / test tokens freely
         };
         var server = new SharpS3Server(settings);
-        var dispatcher = new S3RequestDispatcher(_Backend);
+        var dispatcher = new S3RequestDispatcher(_Backend, TestSharpS3Settings.Unsigned());
         _Handler = new SharpS3TestHttpHandler(server, dispatcher);
         var httpClient = new HttpClient(_Handler, disposeHandler: false);
 
@@ -166,7 +167,7 @@ public partial class SharpS3ClientTests
         string uploadId = initResult.UploadId;
         string.IsNullOrEmpty(uploadId).Should().BeFalse();
 
-        byte[] part1Data = Encoding.UTF8.GetBytes("Part 1 Payload Data --- ");
+        byte[] part1Data = Encoding.UTF8.GetBytes(new string('A', 5 * 1024 * 1024));
         byte[] part2Data = Encoding.UTF8.GetBytes("Part 2 Payload Data Complete!");
 
         var part1 = await _Client.UploadPartAsync(bucket, key, uploadId, 1, part1Data);
@@ -186,7 +187,9 @@ public partial class SharpS3ClientTests
 
         using var getResp = await _Client.GetObjectAsync(bucket, key);
         string assembled = await getResp.ReadAsStringAsync();
-        assembled.Should().Be("Part 1 Payload Data --- Part 2 Payload Data Complete!");
+        assembled.Should().StartWith(new string('A', 1024));
+        assembled.Should().EndWith("Part 2 Payload Data Complete!");
+        assembled.Length.Should().Be(part1Data.Length + part2Data.Length);
     }
 
     [TestMethod]
@@ -447,3 +450,4 @@ public partial class SharpS3ClientTests
         readLog.Enabled.TargetBucket.Should().Be("target-log-bucket");
     }
 }
+

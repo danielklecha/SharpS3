@@ -510,5 +510,64 @@ public partial class SharpS3ClientTests
         SharpS3Client.GetHeaderValue(emptyMsg.Headers, "X-Empty-Test").Should().BeNull();
     }
 
+    #region DownloadFileAsync Validation Coverage Tests
+
+    [TestMethod]
+    public async Task SharpS3Client_DownloadFileAsync_NullOrWhitespaceDestinationPath_ThrowsArgumentNullException()
+    {
+        var (client, mock) = CreateMockClient();
+
+        mock.RegisterHandler((req, ct) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new MemoryStream(new byte[] { 1, 2, 3 }))
+        }));
+
+        // null destinationFilePath
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DownloadFileAsync("bucket", "key", null!));
+
+        // empty destinationFilePath
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DownloadFileAsync("bucket", "key", ""));
+
+        // whitespace destinationFilePath
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DownloadFileAsync("bucket", "key", "   "));
+    }
+
+    [TestMethod]
+    public async Task SharpS3Client_DownloadFileAsync_PathTraversal_ThrowsArgumentException()
+    {
+        var (client, mock) = CreateMockClient();
+
+        mock.RegisterHandler((req, ct) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new MemoryStream(new byte[] { 1, 2, 3 }))
+        }));
+
+        // Path with .. traversal
+        await ShouldThrowAsync<ArgumentException>(() => client.DownloadFileAsync("bucket", "key", @"C:\temp\..\file.txt"));
+
+        // Path with .. in middle
+        await ShouldThrowAsync<ArgumentException>(() => client.DownloadFileAsync("bucket", "key", @"C:\temp\..\..\file.txt"));
+    }
+
+    [TestMethod]
+    public async Task SharpS3Client_DownloadFileAsync_InvalidPathChars_ThrowsArgumentException()
+    {
+        var (client, mock) = CreateMockClient();
+
+        mock.RegisterHandler((req, ct) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new MemoryStream(new byte[] { 1, 2, 3 }))
+        }));
+
+        // Test various invalid path characters
+        foreach (char invalidChar in Path.GetInvalidPathChars())
+        {
+            string path = $"C:\\temp\\file{invalidChar}name.txt";
+            await ShouldThrowAsync<ArgumentException>(() => client.DownloadFileAsync("bucket", "key", path));
+        }
+    }
+
+    #endregion
+
     #endregion
 }

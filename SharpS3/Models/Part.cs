@@ -24,6 +24,12 @@ namespace SharpS3.Models
         public string ChecksumCRC32C { get; set; } = null!;
 
         /// <summary>
+        /// Checksum from CRC64NVME.
+        /// </summary>
+        [XmlElement(ElementName = "ChecksumCRC64NVME")]
+        public string ChecksumCRC64NVME { get; set; } = null!;
+
+        /// <summary>
         /// Checksum from SHA1.
         /// </summary>
         [XmlElement(ElementName = "ChecksumSHA1")]
@@ -77,7 +83,7 @@ namespace SharpS3.Models
         /// Size.
         /// </summary>
         [XmlElement(ElementName = "Size", IsNullable = false)]
-        public int Size
+        public long Size
         {
             get
             {
@@ -96,7 +102,7 @@ namespace SharpS3.Models
 
         private string _ETag = null!;
         private int _PartNumber = 0;
-        private int _Size = 0;
+        private long _Size = 0;
         private DateTime _LastModified = DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Utc);
 
         #endregion
@@ -131,6 +137,12 @@ namespace SharpS3.Models
         public bool ShouldSerializeChecksumCRC32C()
         {
             return !String.IsNullOrEmpty(ChecksumCRC32C);
+        }
+
+        /// <summary>Whether to serialize the CRC64NVME checksum.</summary>
+        public bool ShouldSerializeChecksumCRC64NVME()
+        {
+            return !String.IsNullOrEmpty(ChecksumCRC64NVME);
         }
 
         /// <summary>

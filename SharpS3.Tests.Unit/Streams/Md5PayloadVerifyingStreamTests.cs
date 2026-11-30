@@ -159,6 +159,44 @@ public class Md5PayloadVerifyingStreamTests
         read.Should().Be(0);
     }
 
+    [TestMethod]
+    public async Task ReadAsync_ByteArray_ValidData_VerifiesOnEof()
+    {
+        var (data, md5) = CreateTestData("Async byte-array payload");
+        using var inner = new MemoryStream(data);
+        using var stream = new Md5PayloadVerifyingStream(inner, md5);
+        byte[] buffer = new byte[8];
+        int total = 0;
+        int read;
+
+        while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None)) > 0)
+        {
+            total += read;
+        }
+
+        total.Should().Be(data.Length);
+        stream.BytesRead.Should().Be(data.Length);
+        stream.Verify();
+    }
+
+    [TestMethod]
+    public async Task ReadAsync_ByteArray_DigestMismatch_ThrowsOnEof()
+    {
+        var (data, _) = CreateTestData("Async byte-array original");
+        var (_, wrongMd5) = CreateTestData("Async byte-array altered");
+        using var inner = new MemoryStream(data);
+        using var stream = new Md5PayloadVerifyingStream(inner, wrongMd5);
+        byte[] buffer = new byte[8];
+
+        Func<Task> readToEnd = async () =>
+        {
+            while (await stream.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None) > 0) { }
+        };
+
+        await readToEnd.Should().ThrowAsync<S3Exception>()
+            .Where(ex => ex.Error.Code == ErrorCode.BadDigest);
+    }
+
 #if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
     [TestMethod]
     public void Read_Span_ValidData_VerifiesOnEof()

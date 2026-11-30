@@ -386,20 +386,55 @@ public partial class AwsChunkedDecodingStreamTests
     }
 
     [TestMethod]
-    public async Task AwsChunkedStream_ExtractSignature_MissingSignatureParam_ReturnsNull()
+    public async Task AwsChunkedStream_MissingChunkSignature_ThrowsSignatureDoesNotMatch()
     {
-        // Line 256: ExtractSignature returns null when chunk header does not contain "chunk-signature="
         var serverSigner = new AwsChunkSigner("20261114", "us-east-1", "s3", _SigningKey, SeedSignature);
 
-        // Header has extensions or just size, but no chunk-signature
         string raw = "5;other-param=value\r\nHello\r\n0\r\n\r\n";
         using var memoryStream = new MemoryStream(Encoding.UTF8.GetBytes(raw));
         using var chunkedStream = new AwsChunkedDecodingStream(memoryStream, serverSigner);
 
         byte[] buf = new byte[10];
-        int read = await chunkedStream.ReadAsync(buf, 0, 10);
-        read.Should().Be(5);
-        Encoding.UTF8.GetString(buf, 0, 5).Should().Be("Hello");
+        Func<Task> act = async () => await chunkedStream.ReadAsync(buf, 0, 10);
+        (await act.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+    }
+
+    [TestMethod]
+    public void AwsChunkedStream_MissingFinalChunkSignature_ThrowsSignatureDoesNotMatch()
+    {
+        var clientSigner = new AwsChunkSigner("20261114", "us-east-1", "s3", _SigningKey, SeedSignature);
+        var serverSigner = new AwsChunkSigner("20261114", "us-east-1", "s3", _SigningKey, SeedSignature);
+        byte[] chunkData = Encoding.UTF8.GetBytes("Hello");
+        string chunkSignature = clientSigner.ComputeChunkSignature(chunkData);
+        string raw = $"{chunkData.Length:X};chunk-signature={chunkSignature}\r\nHello\r\n0\r\n\r\n";
+
+        using var memoryStream = new MemoryStream(Encoding.UTF8.GetBytes(raw));
+        using var chunkedStream = new AwsChunkedDecodingStream(memoryStream, serverSigner);
+        byte[] buffer = new byte[10];
+
+        chunkedStream.Read(buffer, 0, buffer.Length).Should().Be(5);
+        Action act = () => chunkedStream.Read(buffer, 0, buffer.Length);
+        act.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+    }
+
+    [TestMethod]
+    public async Task AwsChunkedStream_RequiredTrailerSignatureMissing_ThrowsSignatureDoesNotMatch()
+    {
+        var clientSigner = new AwsChunkSigner("20261114", "us-east-1", "s3", _SigningKey, SeedSignature);
+        var serverSigner = new AwsChunkSigner("20261114", "us-east-1", "s3", _SigningKey, SeedSignature);
+        string finalSignature = clientSigner.ComputeChunkSignature(Array.Empty<byte>());
+        string raw = $"0;chunk-signature={finalSignature}\r\n\r\n";
+
+        using var memoryStream = new MemoryStream(Encoding.UTF8.GetBytes(raw));
+        using var chunkedStream = new AwsChunkedDecodingStream(memoryStream);
+        chunkedStream.AttachSigner(serverSigner, requireTrailerSignature: true);
+
+        byte[] buffer = new byte[1];
+        Func<Task> act = async () => await chunkedStream.ReadAsync(buffer, 0, buffer.Length);
+        (await act.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
     }
 
     [TestMethod]

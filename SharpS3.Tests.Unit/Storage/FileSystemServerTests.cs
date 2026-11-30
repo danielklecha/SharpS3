@@ -16,6 +16,7 @@ using SharpS3;
 using SharpS3.Dispatch;
 using SharpS3.Extensions;
 using SharpS3.Storage;
+using SharpS3.Storage.FileStorage;
 
 [TestClass]
 public class FileSystemServerTests
@@ -29,9 +30,9 @@ public class FileSystemServerTests
         _TempDir = Path.Combine(Path.GetTempPath(), "SharpS3_ServerTests_" + Guid.NewGuid().ToString("N"));
 
         var settings = new SharpS3Settings { EnableSignatures = false };
-        var backend = new FileSystemStorageBackend(_TempDir);
+        var backend = new FileSystemStorageBackend(Path.Combine(_TempDir, "storage"), Path.Combine(_TempDir, "staging"));
         var server = new SharpS3Server(settings);
-        var dispatcher = new S3RequestDispatcher(backend);
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
         var handler = new SharpS3TestHttpHandler(server, dispatcher);
         var httpClient = new HttpClient(handler);
 
@@ -69,7 +70,7 @@ public class FileSystemServerTests
         await _Client!.CreateBucketAsync(bucket);
 
         // Verify directory was created on physical disk
-        string bucketDir = Path.Combine(_TempDir, bucket);
+        string bucketDir = Path.Combine(_TempDir, "storage", bucket);
         Directory.Exists(bucketDir).Should().BeTrue();
 
         // Put object
@@ -98,3 +99,4 @@ public class FileSystemServerTests
         Directory.Exists(bucketDir).Should().BeFalse();
     }
 }
+

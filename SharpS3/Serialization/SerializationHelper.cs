@@ -1,18 +1,12 @@
 namespace SharpS3.Serialization;
 
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Specialized;
 using System.IO;
-using System.Linq;
 using System.Text;
 using System.Xml;
-using System.Xml.Serialization;
-using SharpS3.Models;
 
 /// <summary>
-/// Serialization helper.
-/// Thread-safe; serializers are cached per type in concurrent dictionaries.
+/// Serializes and deserializes S3 XML using generated serializers.
 /// </summary>
 public static class SerializationHelper
 {
@@ -44,20 +38,14 @@ public static class SerializationHelper
         /// </summary>
         /// <typeparam name="T">Type.</typeparam>
         /// <param name="source">Source object.</param>
-        /// <returns>Copy.</returns>
-        public static T CopyObject<T>(T source) where T : class
+        /// <returns>Copy, or null if the source is null.</returns>
+        /// <remarks>Serialization and deserialization failures are propagated to the caller.</remarks>
+        public static T? CopyObject<T>(T? source) where T : class
         {
-            if (source == null) return default(T)!;
+            if (source == null) return null;
 
-            try
-            {
-                string xml = SerializeXml(source, false);
-                return DeserializeXml<T>(xml);
-            }
-            catch (Exception)
-            {
-                return default(T)!;
-            }
+            string xml = SerializeXml(source, false);
+            return DeserializeXml<T>(xml);
         }
 
         /// <summary>

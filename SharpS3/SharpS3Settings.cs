@@ -2,7 +2,6 @@ namespace SharpS3;
 
 using System;
 using System.Threading.Tasks;
-using SharpS3.Models;
 using SharpS3.Protocol;
 
 /// <summary>
@@ -11,16 +10,24 @@ using SharpS3.Protocol;
 public class SharpS3Settings
 {
     /// <summary>
-    /// Enable or disable AWS signature validation. Dependent upon GetSecretKeyAsync being set.
-    /// AWS Signature V4 is validated when this value is true.
+    /// Enable or disable AWS signature validation. Defaults to true and must be explicitly
+    /// disabled for an isolated development/test environment.
     /// </summary>
-    public bool EnableSignatures { get; set; } = false;
+    public bool EnableSignatures { get; set; } = true;
 
     /// <summary>
-    /// Enable or disable legacy AWS Signature V2 validation.
-    /// Has no effect unless EnableSignatures is true.
+    /// Gets or sets whether authenticated body-bearing requests may use
+    /// <c>UNSIGNED-PAYLOAD</c>. Defaults to false because SigV4 then does not authenticate
+    /// request bytes.
     /// </summary>
-    public bool EnableSignatureV2 { get; set; } = false;
+    public bool AllowUnsignedPayloads { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether presigned (query-string authenticated) uploads may use <c>UNSIGNED-PAYLOAD</c>.
+    /// Defaults to true because Amazon S3 presigned PUT/POST URLs never sign the body; the URL signature still
+    /// authenticates the method, path, query and signed headers. Set to false to require a signed payload hash.
+    /// </summary>
+    public bool AllowUnsignedPresignedPayloads { get; set; } = true;
 
     /// <summary>
     /// When true, suffix range requests (Range: bytes=-N) route to ObjectReadRange with RangeSuffixLength set.
@@ -40,7 +47,8 @@ public class SharpS3Settings
     public System.Collections.Generic.List<string> AllowedCorsOrigins { get; set; } = new();
 
     /// <summary>
-    /// When true, validates that request timestamps for header-based requests fall within MaxClockSkew of the server clock.
+    /// When true, validates request timestamps against MaxClockSkew. Header-authenticated requests are checked
+    /// in both directions; presigned requests may not be dated beyond the allowed future skew.
     /// Defaults to true in production to prevent replay attacks.
     /// </summary>
     public bool ValidateTimestampSkew { get; set; } = true;
@@ -52,10 +60,11 @@ public class SharpS3Settings
     public TimeSpan MaxClockSkew { get; set; } = TimeSpan.FromMinutes(15);
 
     /// <summary>
-    /// When true, restricts virtual-hosted bucket routing strictly to configured BaseDomains,
-    /// rejecting fallback resolution for arbitrary hostnames. Default is false.
+    /// When true (default), virtual-hosted bucket routing is restricted to configured BaseDomains and every other
+    /// hostname is treated as path-style. When false, a hostname that matches no base domain is split at its first
+    /// dot and the first label is used as the bucket name, which misroutes hosts such as <c>api.example.com</c>.
     /// </summary>
-    public bool RestrictVirtualHostingToBaseDomains { get; set; } = false;
+    public bool RestrictVirtualHostingToBaseDomains { get; set; } = true;
 
     /// <summary>
     /// Base domains for virtual-hosted bucket routing (e.g. "s3.amazonaws.com").
@@ -114,6 +123,10 @@ public class SharpS3Settings
         if (hostname.EndsWith(".", StringComparison.Ordinal))
             return null;
 
+        // "bucket.localhost" is unambiguous and always resolves virtual-hosted for local development.
+        if (hostname.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) && hostname.Length > ".localhost".Length)
+            return "localhost";
+
         // If RestrictVirtualHostingToBaseDomains is false, fallback to assuming subdomain is bucket and domain is base domain.
         if (!RestrictVirtualHostingToBaseDomains)
         {
@@ -146,11 +159,11 @@ public class SharpS3Settings
     public Func<IS3Request, Task<bool>>? IsAnonymousRequestAllowedAsync { get; set; }
 
     /// <summary>
-    /// When true, signature validation runs before PreRequestHandler, so PreRequestHandler only sees authenticated
-    /// (or anonymously permitted) requests. When false (default), PreRequestHandler runs first and sees unauthenticated input.
+    /// When true (default), signature validation runs before PreRequestHandler, so PreRequestHandler only sees authenticated
+    /// (or anonymously permitted) requests. When false, PreRequestHandler runs first and sees unauthenticated input.
     /// Has no effect when EnableSignatures is false.
     /// </summary>
-    public bool ValidateSignaturesBeforePreRequestHandler { get; set; } = false;
+    public bool ValidateSignaturesBeforePreRequestHandler { get; set; } = true;
 
     /// <summary>
     /// Optional pre-request hook. Return an S3ServerResponse to short-circuit and send an immediate response.
@@ -192,4 +205,41 @@ public class SharpS3Settings
     /// Custom logger delegate.
     /// </summary>
     public Action<string>? Logger { get; set; }
+
+    /// <summary>
+    /// Gets or sets the directory used to stage request bodies while their checksums or signatures are verified.
+    /// Null uses the system temporary directory. Use a private directory with sufficient capacity in production,
+    /// because staged files contain uploaded object data until verification completes.
+    /// </summary>
+    public string? PayloadStagingDirectory { get; set; }
+
+    /// <summary>
+    /// Gets or sets the largest declared request body, in bytes, that is staged in memory instead of on disk
+    /// during verification. Default is 1 MiB; 0 always stages on disk.
+    /// </summary>
+    public long PayloadMemoryStagingThreshold
+    {
+        get => _PayloadMemoryStagingThreshold;
+        set
+        {
+            if (value < 0 || value > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(PayloadMemoryStagingThreshold));
+            _PayloadMemoryStagingThreshold = value;
+        }
+    }
+
+    private long _PayloadMemoryStagingThreshold = 1024 * 1024;
+
+    /// <summary>
+    /// Reserved server-side encryption settings. Non-default values are rejected when the server or dispatcher is
+    /// constructed and while requests are processed.
+    /// </summary>
+    public SseSettings Sse { get; set; } = new();
+
+    internal void ValidateConfiguration()
+    {
+        if (Sse == null)
+            throw new ArgumentNullException(nameof(Sse));
+
+        Sse.ValidateConfiguration();
+    }
 }

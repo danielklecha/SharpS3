@@ -20,6 +20,10 @@
         [EnumMember(Value = "CRC32C")]
         [XmlEnum(Name = "CRC32C")]
         CRC32C,
+        /// <summary>CRC64NVME.</summary>
+        [EnumMember(Value = "CRC64NVME")]
+        [XmlEnum(Name = "CRC64NVME")]
+        CRC64NVME,
         /// <summary>
         /// SHA1.
         /// </summary>

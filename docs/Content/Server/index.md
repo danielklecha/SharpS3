@@ -8,8 +8,8 @@ SharpS3 provides high-performance, transport-agnostic server-side Amazon S3 supp
 
 The SharpS3 server pipeline performs three primary functions:
 
-1. **Request Deserialization & Protocol Parsing (`ISharpS3Server`):** Reads incoming raw HTTP metadata (`method`, `path`, `query`, `headers`, and standard `System.IO.Stream`), performs SigV4/SigV2 signature validation, resolves virtual-hosted or path-style routing, and packages the request into a strongly-typed `S3Request`.
-2. **Operation Dispatching (`S3RequestDispatcher`):** Runs pre-request and authenticated hooks, checks permissions, and maps the `S3Request` to the corresponding `IS3StorageBackend` operation.
+1. **Request Deserialization & Protocol Parsing (`ISharpS3Server`):** Reads incoming raw HTTP metadata (`method`, `path`, `query`, `headers`, and standard `System.IO.Stream`), performs SigV4 signature validation, resolves virtual-hosted or path-style routing, and packages the request into a strongly-typed `S3Request`.
+2. **Operation Dispatching (`S3RequestDispatcher`):** Runs pre-request and authenticated hooks, checks permissions, and maps the `S3Request` to the appropriate storage service exposed by `IS3StorageBackend`.
 3. **Response Serialization:** Takes typed `IS3Response` models (or `S3Exception` error details) and serializes them into standard Amazon S3 XML payloads, HTTP status codes, and HTTP headers (`S3ServerResponse`).
 
 ```
@@ -39,6 +39,7 @@ using SharpS3;
 using SharpS3.Dispatch;
 using SharpS3.Extensions;
 using SharpS3.Storage;
+using SharpS3.Storage.FileStorage;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -51,7 +52,7 @@ settings.Credentials["AKIAIOSFODNN7EXAMPLE"] = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX
 
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton<ISharpS3Server, SharpS3Server>();
-builder.Services.AddSingleton<IS3StorageBackend>(_ => new FileSystemStorageBackend(@"C:\Data\S3Storage"));
+builder.Services.AddSingleton<IS3StorageBackend>(_ => new FileSystemStorageBackend(@"C:\Data\S3Storage", @"C:\Data\S3Staging"));
 builder.Services.AddSingleton<S3RequestDispatcher>();
 
 var app = builder.Build();
@@ -160,3 +161,4 @@ foreach (var bucket in response.Buckets)
     Console.WriteLine($"Bucket: {bucket.BucketName}");
 }
 ```
+

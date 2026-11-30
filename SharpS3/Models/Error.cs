@@ -76,6 +76,8 @@ namespace SharpS3.Models
                         return "The specified bucket is not valid.";
                     case ErrorCode.InvalidBucketState:
                         return "The request is not valid with the current state of the bucket.";
+                    case ErrorCode.ObjectLockConfigurationNotFoundError:
+                        return "Object Lock configuration does not exist for this bucket.";
                     case ErrorCode.InvalidDigest:
                         return "The Content-MD5 you specified is not valid.";
                     case ErrorCode.InvalidEncryptionAlgorithmError:
@@ -430,6 +432,8 @@ namespace SharpS3.Models
                         return 404;
                     case ErrorCode.NoSuchLifecycleConfiguration:
                         return 404;
+                    case ErrorCode.ObjectLockConfigurationNotFoundError:
+                        return 404;
                     case ErrorCode.NoSuchTagSetError:
                     case ErrorCode.NoSuchTagSet:
                     case ErrorCode.NoSuchWebsiteConfiguration:
@@ -509,6 +513,17 @@ namespace SharpS3.Models
         public Error()
         {
 
+        }
+
+        /// <summary>
+        /// Instantiate with error code and custom message.
+        /// </summary>
+        /// <param name="error">ErrorCode.</param>
+        /// <param name="message">Custom error message.</param>
+        public Error(ErrorCode error, string message)
+        {
+            Code = error;
+            _Message = message;
         }
 
         /// <summary>

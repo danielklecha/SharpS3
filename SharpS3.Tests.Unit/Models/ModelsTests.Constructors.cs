@@ -804,7 +804,9 @@ public class ModelsConstructorsTests
         // Hostname ending with dot
         settings.GetMatchingBaseDomain("localhost.").Should().BeNull();
 
-        // Hostname with segments not matching base domains
+        // Hostname with segments not matching base domains is path-style by default; the fallback is opt-in.
+        settings.GetMatchingBaseDomain("mybucket.customdomain.org").Should().BeNull();
+        settings.RestrictVirtualHostingToBaseDomains = false;
         settings.GetMatchingBaseDomain("mybucket.customdomain.org").Should().Be("customdomain.org");
 
         // Logger getter/setter
@@ -1559,6 +1561,133 @@ public class ModelsConstructorsTests
         res.NextKeyMarker.Should().Be("nkm");
         res.NextUploadIdMarker.Should().Be("nuid");
         res.IsTruncated.Should().BeTrue();
+    }
+
+    #endregion
+
+    #region OperationLimitsSettings Coverage Tests
+
+    [TestMethod]
+    public void OperationLimitsSettings_MaxConcurrentRequests_Validation()
+    {
+        var limits = new OperationLimitsSettings();
+
+        // Valid positive value
+        limits.MaxConcurrentRequests = 10;
+        limits.MaxConcurrentRequests.Should().Be(10);
+
+        // Zero is valid (value.HasValue && value.Value < 0 is false for 0)
+        limits.MaxConcurrentRequests = 0;
+        limits.MaxConcurrentRequests.Should().Be(0);
+
+        // Null is valid (disabled)
+        limits.MaxConcurrentRequests = null;
+        limits.MaxConcurrentRequests.Should().BeNull();
+
+        // Negative value throws ArgumentOutOfRangeException (covers line 77)
+        Action actNegative = () => limits.MaxConcurrentRequests = -1;
+        actNegative.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxConcurrentRequests");
+
+        Action actNegativeLarge = () => limits.MaxConcurrentRequests = -100;
+        actNegativeLarge.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxConcurrentRequests");
+    }
+
+    [TestMethod]
+    public void OperationLimitsSettings_MaxConcurrentRequestsPerClient_Validation()
+    {
+        var limits = new OperationLimitsSettings();
+
+        // Valid positive value
+        limits.MaxConcurrentRequestsPerClient = 5;
+        limits.MaxConcurrentRequestsPerClient.Should().Be(5);
+
+        // Zero is valid
+        limits.MaxConcurrentRequestsPerClient = 0;
+        limits.MaxConcurrentRequestsPerClient.Should().Be(0);
+
+        // Null is valid (disabled)
+        limits.MaxConcurrentRequestsPerClient = null;
+        limits.MaxConcurrentRequestsPerClient.Should().BeNull();
+
+        // Negative value throws ArgumentOutOfRangeException (covers line 94)
+        Action actNegative = () => limits.MaxConcurrentRequestsPerClient = -1;
+        actNegative.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxConcurrentRequestsPerClient");
+
+        Action actNegativeLarge = () => limits.MaxConcurrentRequestsPerClient = -50;
+        actNegativeLarge.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxConcurrentRequestsPerClient");
+    }
+
+    [TestMethod]
+    public void OperationLimitsSettings_OtherValidationProperties()
+    {
+        var limits = new OperationLimitsSettings();
+
+        // MaxPutObjectSize validation
+        limits.MaxPutObjectSize = 1024;
+        limits.MaxPutObjectSize.Should().Be(1024);
+
+        Action actPutSizeNegative = () => limits.MaxPutObjectSize = 0;
+        actPutSizeNegative.Should().Throw<ArgumentOutOfRangeException>();
+
+        Action actPutSizeNegative2 = () => limits.MaxPutObjectSize = -1;
+        actPutSizeNegative2.Should().Throw<ArgumentOutOfRangeException>();
+
+        // MaxUploadPartSize validation
+        limits.MaxUploadPartSize = 1024 * 1024;
+        limits.MaxUploadPartSize.Should().Be(1024 * 1024);
+
+        Action actPartSizeNegative = () => limits.MaxUploadPartSize = 0;
+        actPartSizeNegative.Should().Throw<ArgumentOutOfRangeException>();
+
+        Action actPartSizeNegative2 = () => limits.MaxUploadPartSize = -1;
+        actPartSizeNegative2.Should().Throw<ArgumentOutOfRangeException>();
+
+        // MaxXmlPayloadSize validation
+        limits.MaxXmlPayloadSize = 1024 * 1024;
+        limits.MaxXmlPayloadSize.Should().Be(1024 * 1024);
+
+        Action actXmlSizeNegative = () => limits.MaxXmlPayloadSize = 0;
+        actXmlSizeNegative.Should().Throw<ArgumentOutOfRangeException>();
+
+        Action actXmlSizeNegative2 = () => limits.MaxXmlPayloadSize = -1;
+        actXmlSizeNegative2.Should().Throw<ArgumentOutOfRangeException>();
+
+        // MaxListObjectsEntries
+        limits.MaxListObjectsEntries = 50000;
+        limits.MaxListObjectsEntries.Should().Be(50000);
+
+        limits.MaxListObjectsEntries = 0;
+        limits.MaxListObjectsEntries.Should().Be(0);
+
+        limits.MaxListObjectsEntries = -1;
+        limits.MaxListObjectsEntries.Should().Be(-1);
+
+        // MaxRequestBodySize (nullable, no validation)
+        limits.MaxRequestBodySize = 1000000;
+        limits.MaxRequestBodySize.Should().Be(1000000);
+
+        limits.MaxRequestBodySize = null;
+        limits.MaxRequestBodySize.Should().BeNull();
+        Action invalidRequestBodySize = () => limits.MaxRequestBodySize = 0;
+        invalidRequestBodySize.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxRequestBodySize");
+        Action negativeRequestBodySize = () => limits.MaxRequestBodySize = -1;
+        negativeRequestBodySize.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxRequestBodySize");
+
+        // MaxRequestsPerClientPerMinute (nullable, no validation in setter)
+        limits.MaxRequestsPerClientPerMinute = 100;
+        limits.MaxRequestsPerClientPerMinute.Should().Be(100);
+
+        limits.MaxRequestsPerClientPerMinute = null;
+        limits.MaxRequestsPerClientPerMinute.Should().BeNull();
+        Action invalidRateLimit = () => limits.MaxRequestsPerClientPerMinute = -1;
+        invalidRateLimit.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxRequestsPerClientPerMinute");
     }
 
     #endregion

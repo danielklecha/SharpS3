@@ -198,6 +198,8 @@ public class SerializationHelperTests
         var deserialized = SerializationHelper.DeserializeXml<ListVersionsResult>(xmlEntries);
         deserialized.Name.Should().Be("my-bucket");
         deserialized.Entries.Count.Should().Be(2);
+        deserialized.Versions[0].VersionId.Should().Be("v1");
+        deserialized.DeleteMarkers[0].VersionId.Should().Be("v2");
 
         // Parameterized constructor
         var paramLvr = new ListVersionsResult(
@@ -610,15 +612,37 @@ public class SerializationHelperTests
         actNullObject.Should().Throw<ArgumentNullException>();
     }
 
+    [TestMethod]
+    public void DeserializeXml_DateTime_RejectsInvalidValuesAndHandlesNullableDates()
+    {
+        const string invalid = "<Retention><RetainUntilDate>not-a-date</RetainUntilDate></Retention>";
+        Action deserialize = () => SerializationHelper.DeserializeXml<Retention>(invalid);
+        deserialize.Should().Throw<System.Xml.XmlException>();
+        Action nonNullable = () => SerializationHelper.DeserializeXml<Part>("<Part><LastModified>not-a-date</LastModified></Part>");
+        nonNullable.Should().Throw<System.Xml.XmlException>();
+
+        const string nil = "<Retention xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><RetainUntilDate xsi:nil=\"true\"/><Mode>COMPLIANCE</Mode></Retention>";
+        var empty = SerializationHelper.DeserializeXml<Retention>(nil);
+        empty.RetainUntilDate.Should().BeNull();
+        empty.Mode.Should().Be(RetentionModeEnum.Compliance);
+
+        const string invalidNil = "<Retention xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><RetainUntilDate xsi:nil=\"invalid\"/></Retention>";
+        Action deserializeInvalidNil = () => SerializationHelper.DeserializeXml<Retention>(invalidNil);
+        deserializeInvalidNil.Should().Throw<System.Xml.XmlException>();
+
+        const string valid = "<Retention><RetainUntilDate>2030-01-01T00:00:00Z</RetainUntilDate></Retention>";
+        SerializationHelper.DeserializeXml<Retention>(valid).RetainUntilDate.Should()
+            .Be(new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    }
+
 
     #region Relocated-CoverageCompletion-Serialization-Tests
 
     [TestMethod]
-    public void SerializationHelper_CopyObject_CatchBlock_And_TelemetryStages()
+    public void SerializationHelper_CopyObject_PropagatesFailure_And_TelemetryStages()
     {
-        // CopyObject catch block
-        var copyRes = SerializationHelper.CopyObject<ThrowingXmlObject>(new ThrowingXmlObject());
-        copyRes.Should().BeNull();
+        Action copy = () => SerializationHelper.CopyObject(new ThrowingXmlObject());
+        copy.Should().Throw<NotSupportedException>();
 
         // DeserializeXml / SerializeXml with active RequestTelemetry to cover TelemetryStage.Fail catch filters
         using var actListener = new ActivityListener

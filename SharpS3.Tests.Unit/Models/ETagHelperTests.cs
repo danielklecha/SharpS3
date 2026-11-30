@@ -87,4 +87,25 @@ public class ETagHelperTests
         string expectedHex = BitConverter.ToString(md5.ComputeHash(combined)).Replace("-", "").ToLowerInvariant();
         composite.Should().Be($"\"{expectedHex}-2\"");
     }
+
+    [TestMethod]
+    public void ETagHelper_ComputeMethods_RejectNullAndMalformedDigests()
+    {
+        ETagHelper.ComputeETag(Array.Empty<byte>()).Should().Be("\"d41d8cd98f00b204e9800998ecf8427e\"");
+
+        Action nullData = () => ETagHelper.ComputeETag(null!);
+        nullData.Should().Throw<ArgumentNullException>().WithParameterName("data");
+
+        Action nullParts = () => ETagHelper.ComputeMultipartETag(null!);
+        nullParts.Should().Throw<ArgumentNullException>().WithParameterName("partDigests");
+
+        Action nullDigest = () => ETagHelper.ComputeMultipartETag(new byte[][] { null! });
+        nullDigest.Should().Throw<ArgumentException>().WithParameterName("partDigests");
+
+        Action wrongLength = () => ETagHelper.ComputeMultipartETag(new[] { new byte[15] });
+        wrongLength.Should().Throw<ArgumentException>().WithParameterName("partDigests");
+
+        ETagHelper.ComputeMultipartETag(Array.Empty<byte[]>()).Should().EndWith("-0\"");
+        ETagHelper.ComputeMultipartETag(new Queue<byte[]>(new[] { new byte[16] })).Should().EndWith("-1\"");
+    }
 }

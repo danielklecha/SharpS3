@@ -114,12 +114,6 @@ namespace SharpS3
                     null,
                     "1 when signature validation is enabled.");
 
-                _Meter.CreateObservableGauge<int>(
-                    S3ServerTelemetryNames.ConfigSignatureV2Enabled,
-                    () => ObserveFlag(serverSettings, s => s.EnableSignatures && s.EnableSignatureV2),
-                    null,
-                    "1 when legacy signature V2 validation is enabled.");
-
                 _Meter.CreateObservableGauge<long>(
                     S3ServerTelemetryNames.ConfigMaxPutObjectSize,
                     () => ObserveMaxPutObjectSize(serverSettings),

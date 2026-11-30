@@ -17,12 +17,14 @@ using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Serialization;
 using SharpS3.Storage;
-using SharpS3.Storage.FileSystem;
+using SharpS3.Storage.FileStorage;
 
 [TestClass]
 public partial class FileSystemStorageBackendTests
 {
     private string _tempDir = null!;
+    private string _uploadsDir = null!;
+    private string _testDir = null!;
     private FileSystemStorageBackend _backend = null!;
     private string _TempDir => _tempDir;
     private FileSystemStorageBackend _Backend => _backend;
@@ -30,9 +32,11 @@ public partial class FileSystemStorageBackendTests
     [TestInitialize]
     public void Setup()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), "SharpS3_FSTests_" + Guid.NewGuid().ToString("N"));
+        _testDir = Path.Combine(Path.GetTempPath(), "SharpS3_FSTests_" + Guid.NewGuid().ToString("N"));
+        _tempDir = Path.Combine(_testDir, "storage");
+        _uploadsDir = Path.Combine(_testDir, "staging");
         Directory.CreateDirectory(_tempDir);
-        _backend = new FileSystemStorageBackend(_tempDir);
+        _backend = new FileSystemStorageBackend(_tempDir, _uploadsDir);
     }
 
     [TestCleanup]
@@ -40,9 +44,9 @@ public partial class FileSystemStorageBackendTests
     {
         try
         {
-            if (Directory.Exists(_tempDir))
+            if (Directory.Exists(_testDir))
             {
-                Directory.Delete(_tempDir, true);
+                Directory.Delete(_testDir, true);
             }
         }
         catch
@@ -54,109 +58,228 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public void Constructor_NullDirectory_ThrowsArgumentNullException()
     {
-        Action act1 = () => new FileSystemStorageBackend(null!);
+        Action act1 = () => new FileSystemStorageBackend(null!, _uploadsDir);
         act1.Should().Throw<ArgumentNullException>();
 
-        Action act2 = () => new FileSystemStorageBackend("   ");
+        Action act2 = () => new FileSystemStorageBackend("   ", _uploadsDir);
         act2.Should().Throw<ArgumentNullException>();
+    }
+
+    [TestMethod]
+    public void Constructor_RejectsInvalidOrOverlappingStagingPaths()
+    {
+        Action nullUploads = () => new FileSystemStorageBackend(_tempDir, null!);
+        Action blankUploads = () => new FileSystemStorageBackend(_tempDir, " ");
+        nullUploads.Should().Throw<ArgumentNullException>();
+        blankUploads.Should().Throw<ArgumentNullException>();
+
+        Action same = () => new FileSystemStorageBackend(_tempDir, _tempDir + Path.DirectorySeparatorChar);
+        Action child = () => new FileSystemStorageBackend(_tempDir, Path.Combine(_tempDir, "staging"));
+        Action parent = () => new FileSystemStorageBackend(_tempDir, _testDir);
+        same.Should().Throw<ArgumentException>();
+        child.Should().Throw<ArgumentException>();
+        parent.Should().Throw<ArgumentException>();
+    }
+
+    [TestMethod]
+    public async Task ListObjects_RejectsNegativeMaximum()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("limited-bucket", null);
+        var request = new S3Request("GET", "/limited-bucket", null!, null!, Stream.Null) { MaxKeys = -1 };
+        Func<Task> list = () => _backend.ListObjectsService!.ListObjectsAsync("limited-bucket", request);
+        (await list.Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
+    }
+
+    [TestMethod]
+    public async Task BucketDeletion_FailsClosedWhenPersistedUploadMetadataIsUnreadableOrCorrupt()
+    {
+        const string bucket = "corrupt-upload-state";
+        await _backend.CreateBucketService!.CreateBucketAsync(bucket, null);
+        var upload = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync(bucket, "file");
+        string infoPath = Path.Combine(_uploadsDir, upload.UploadId, ".uploadinfo");
+        var restarted = new FileSystemStorageBackend(_tempDir, _uploadsDir);
+
+        using (var locked = new FileStream(infoPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var deleteLocked = () => restarted.DeleteBucketService!.DeleteBucketAsync(bucket);
+            await deleteLocked.Should().ThrowAsync<IOException>();
+        }
+        File.WriteAllText(infoPath, "invalid");
+        var deleteCorrupt = () => restarted.DeleteBucketService!.DeleteBucketAsync(bucket);
+        await deleteCorrupt.Should().ThrowAsync<InvalidDataException>();
+        (await restarted.BucketExistsService!.BucketExistsAsync(bucket)).Should().BeTrue();
+    }
+
+    [TestMethod]
+    public async Task SeparateStagingDirectory_SupportsRecoveryAndUploadLifecycle()
+    {
+        const string bucket = "staging-bucket";
+        await _backend.CreateBucketService!.CreateBucketAsync(bucket, null);
+        var upload = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync(bucket, "multipart.txt");
+        byte[] content = Encoding.UTF8.GetBytes("multipart data");
+        string etag = await _backend.UploadPartService!.UploadPartAsync(bucket, "multipart.txt", upload.UploadId, 1, new MemoryStream(content), content.Length);
+
+        Directory.Exists(Path.Combine(_uploadsDir, upload.UploadId)).Should().BeTrue();
+        Directory.Exists(Path.Combine(_tempDir, ".uploads")).Should().BeFalse();
+        var restarted = new FileSystemStorageBackend(_tempDir + Path.DirectorySeparatorChar, _uploadsDir + Path.DirectorySeparatorChar);
+        (await restarted.ListMultipartUploadsService!.ListMultipartUploadsAsync(bucket)).Uploads.Should().ContainSingle(x => x.UploadId == upload.UploadId);
+        (await restarted.ListPartsService!.ListPartsAsync(bucket, "multipart.txt", upload.UploadId)).Parts.Should().ContainSingle();
+        await restarted.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(bucket, "multipart.txt", upload.UploadId,
+            new CompleteMultipartUpload { Parts = new List<Part> { new() { PartNumber = 1, ETag = etag } } });
+
+        var deletedFiles = new List<string>();
+        restarted.FileDeleter = path =>
+        {
+            deletedFiles.Add(path);
+            File.Delete(path);
+        };
+        await restarted.PutObjectService!.PutObjectAsync(bucket, "multipart.txt", new MemoryStream(content), content.Length, "text/plain");
+        await restarted.CopyObjectService!.CopyObjectAsync(bucket, "multipart.txt", bucket, "copy.txt");
+        deletedFiles.Should().Contain(path => path.StartsWith(_uploadsDir) && path.EndsWith(".object.tmp"));
+        deletedFiles.Should().Contain(path => path.StartsWith(_uploadsDir) && path.EndsWith(".copy.tmp"));
+        using var copied = await restarted.GetObjectService!.GetObjectAsync(bucket, "copy.txt");
+        using var copyData = new MemoryStream();
+        await copied.Stream.CopyToAsync(copyData);
+        copyData.ToArray().Should().Equal(content);
+
+        var aborted = await restarted.CreateMultipartUploadService!.CreateMultipartUploadAsync(bucket, "aborted.txt");
+        await restarted.AbortMultipartUploadService!.AbortMultipartUploadAsync(bucket, "aborted.txt", aborted.UploadId);
+        Directory.GetFileSystemEntries(_uploadsDir).Should().BeEmpty();
+        Directory.Exists(Path.Combine(_tempDir, ".uploads")).Should().BeFalse();
+    }
+
+    [TestMethod]
+    public void Constructor_RejectsStagingPathThroughSymbolicLink()
+    {
+        string link = Path.Combine(_testDir, "staging-link");
+        Directory.CreateSymbolicLink(link, _uploadsDir);
+
+        Action construct = () => new FileSystemStorageBackend(_tempDir, Path.Combine(link, "nested"));
+        construct.Should().Throw<S3Exception>().Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
+    }
+
+    [TestMethod]
+    public void Constructor_RejectsStagingOnAnotherFilesystem()
+    {
+        string? alternateVolume = Environment.GetEnvironmentVariable("SHARPS3_TEST_ALTERNATE_VOLUME");
+        if (string.IsNullOrWhiteSpace(alternateVolume))
+        {
+            Assert.Inconclusive("Set SHARPS3_TEST_ALTERNATE_VOLUME to a writable directory on a different filesystem.");
+            return;
+        }
+
+        string staging = Path.Combine(alternateVolume, "SharpS3CrossVolume-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        try
+        {
+            Action construct = () => new FileSystemStorageBackend(_tempDir, staging);
+            construct.Should().Throw<IOException>().WithMessage("*same filesystem*");
+            Directory.GetFileSystemEntries(staging).Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(staging);
+        }
     }
 
     [TestMethod]
     public async Task Bucket_Operations_Full_Lifecycle()
     {
         // 1. BucketExists initially false
-        (await _backend.BucketExistsAsync("my-bucket")).Should().BeFalse();
+        (await _backend.BucketExistsService!.BucketExistsAsync("my-bucket")).Should().BeFalse();
 
         // 2. CreateBucketAsync
-        await _backend.CreateBucketAsync("my-bucket", new CreateBucketConfiguration("us-west-2"));
-        (await _backend.BucketExistsAsync("my-bucket")).Should().BeTrue();
+        await _backend.CreateBucketService!.CreateBucketAsync("my-bucket", new CreateBucketConfiguration("us-west-2"));
+        (await _backend.BucketExistsService!.BucketExistsAsync("my-bucket")).Should().BeTrue();
 
         // 3. ListBucketsAsync
         var dummyReq = new S3Request("GET", "/", null!, null!, Stream.Null);
-        var buckets = await _backend.ListBucketsAsync(dummyReq);
+        var buckets = await _backend.ListBucketsService!.ListBucketsAsync(dummyReq);
         buckets.Buckets.BucketList.Should().Contain(b => b.Name == "my-bucket");
 
         // 4. GetBucketLocationAsync
-        var loc = await _backend.GetBucketLocationAsync("my-bucket");
+        var loc = await _backend.GetBucketLocationService!.GetBucketLocationAsync("my-bucket");
         loc.Should().NotBeNull();
 
         // 5. Bucket ACL
-        var acl = await _backend.GetBucketAclAsync("my-bucket");
+        var acl = await _backend.GetBucketAclService!.GetBucketAclAsync("my-bucket");
         acl.Should().NotBeNull();
-        await _backend.SetBucketAclAsync("my-bucket", new AccessControlPolicy());
-        await _backend.DeleteBucketAclAsync("my-bucket");
+        await _backend.SetBucketAclService!.SetBucketAclAsync("my-bucket", new AccessControlPolicy());
+        await _backend.DeleteBucketAclService!.DeleteBucketAclAsync("my-bucket");
 
         // 6. Bucket Tags
-        var actNoTags = async () => await _backend.GetBucketTagsAsync("my-bucket");
+        var actNoTags = async () => await _backend.GetBucketTagsService!.GetBucketTagsAsync("my-bucket");
         (await actNoTags.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchTagSet);
 
         var newTags = new Tagging(new TagSet(new List<Tag> { new Tag("k1", "v1") }));
-        await _backend.SetBucketTagsAsync("my-bucket", newTags);
-        var retrievedTags = await _backend.GetBucketTagsAsync("my-bucket");
+        await _backend.SetBucketTagsService!.SetBucketTagsAsync("my-bucket", newTags);
+        var retrievedTags = await _backend.GetBucketTagsService!.GetBucketTagsAsync("my-bucket");
         retrievedTags.Tags.Tags.Should().Contain(t => t.Key == "k1" && t.Value == "v1");
-        await _backend.DeleteBucketTagsAsync("my-bucket");
+        await _backend.DeleteBucketTagsService!.DeleteBucketTagsAsync("my-bucket");
 
         // 7. Bucket Versioning
-        var ver = await _backend.GetBucketVersioningAsync("my-bucket");
+        var ver = await _backend.GetBucketVersioningService!.GetBucketVersioningAsync("my-bucket");
         ver.Should().NotBeNull();
-        await _backend.SetBucketVersioningAsync("my-bucket", new VersioningConfiguration(VersioningStatusEnum.Enabled, MfaDeleteStatusEnum.Disabled));
-        var verEnabled = await _backend.GetBucketVersioningAsync("my-bucket");
-        verEnabled.Status.Should().Be(VersioningStatusEnum.Enabled);
+        var actVersioning = async () => await _backend.SetBucketVersioningService!.SetBucketVersioningAsync(
+            "my-bucket",
+            new VersioningConfiguration(VersioningStatusEnum.Enabled, MfaDeleteStatusEnum.Disabled));
+        (await actVersioning.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NotImplemented);
 
         // 8. Bucket Website
-        var actNoWeb = async () => await _backend.GetBucketWebsiteAsync("my-bucket");
+        var actNoWeb = async () => await _backend.GetBucketWebsiteService!.GetBucketWebsiteAsync("my-bucket");
         (await actNoWeb.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchWebsiteConfiguration);
 
         var webConfig = new WebsiteConfiguration(new RedirectAllRequestsTo("example.com", ProtocolEnum.Https), new IndexDocument("index.html"), new ErrorDocument("error.html"), new RoutingRules());
-        await _backend.SetBucketWebsiteAsync("my-bucket", webConfig);
-        var retrievedWeb = await _backend.GetBucketWebsiteAsync("my-bucket");
+        await _backend.SetBucketWebsiteService!.SetBucketWebsiteAsync("my-bucket", webConfig);
+        var retrievedWeb = await _backend.GetBucketWebsiteService!.GetBucketWebsiteAsync("my-bucket");
         retrievedWeb.IndexDocument.Suffix.Should().Be("index.html");
-        await _backend.DeleteBucketWebsiteAsync("my-bucket");
+        await _backend.DeleteBucketWebsiteService!.DeleteBucketWebsiteAsync("my-bucket");
 
         // 9. Bucket Logging
-        var logging = await _backend.GetBucketLoggingAsync("my-bucket");
+        var logging = await _backend.GetBucketLoggingService!.GetBucketLoggingAsync("my-bucket");
         logging.Should().NotBeNull();
-        await _backend.SetBucketLoggingAsync("my-bucket", new BucketLoggingStatus(new LoggingEnabled("logs", "access/", new TargetGrants())));
+        await _backend.SetBucketLoggingService!.SetBucketLoggingAsync("my-bucket", new BucketLoggingStatus(new LoggingEnabled("logs", "access/", new TargetGrants())));
 
         // 10. DeleteBucketAsync non-existent bucket throws NoSuchBucket
-        var actDelMissing = async () => await _backend.DeleteBucketAsync("ghost-bucket");
+        var actDelMissing = async () => await _backend.DeleteBucketService!.DeleteBucketAsync("ghost-bucket");
         (await actDelMissing.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
         // 11. DeleteBucketAsync on empty bucket succeeds
-        await _backend.DeleteBucketAsync("my-bucket");
-        (await _backend.BucketExistsAsync("my-bucket")).Should().BeFalse();
+        await _backend.DeleteBucketService!.DeleteBucketAsync("my-bucket");
+        (await _backend.BucketExistsService!.BucketExistsAsync("my-bucket")).Should().BeFalse();
     }
 
     [TestMethod]
     public async Task Object_CRUD_Range_And_Copy_Operations()
     {
-        await _backend.CreateBucketAsync("files", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("files", null);
 
         // GetObject on non-existent object throws NoSuchKey
-        var actMissing = async () => await _backend.GetObjectAsync("files", "ghost.txt");
+        var actMissing = async () => await _backend.GetObjectService!.GetObjectAsync("files", "ghost.txt");
         (await actMissing.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await _backend.GetObjectMetadataAsync("files", "ghost.txt")).Should().BeNull();
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("files", "ghost.txt")).Should().BeNull();
 
         // PutObjectAsync with metadata
         byte[] data = Encoding.UTF8.GetBytes("0123456789abcdefghij");
         using var putStream = new MemoryStream(data);
         var metadata = new Dictionary<string, string> { ["author"] = "tester" };
-        string etag = await _backend.PutObjectAsync("files", "sample.txt", putStream, data.Length, "text/plain", metadata);
+        string etag = await _backend.PutObjectService!.PutObjectAsync("files", "sample.txt", putStream, data.Length, "text/plain", metadata);
         etag.Should().NotBeNullOrEmpty();
 
         // GetObjectMetadataAsync
-        var meta = await _backend.GetObjectMetadataAsync("files", "sample.txt");
+        var meta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("files", "sample.txt");
         meta.Should().NotBeNull();
         meta!.Size.Should().Be(data.Length);
         meta.ContentType.Should().Be("text/plain");
 
         // GetObjectAsync full
-        using (var obj = await _backend.GetObjectAsync("files", "sample.txt"))
+        using (var obj = await _backend.GetObjectService!.GetObjectAsync("files", "sample.txt"))
         {
             obj.ContentLength.Should().Be(data.Length);
             using var ms = new MemoryStream();
@@ -165,7 +288,7 @@ public partial class FileSystemStorageBackendTests
         }
 
         // GetObjectAsync range
-        using (var rangeObj = await _backend.GetObjectAsync("files", "sample.txt", rangeStart: 2, rangeEnd: 5))
+        using (var rangeObj = await _backend.GetObjectService!.GetObjectAsync("files", "sample.txt", rangeStart: 2, rangeEnd: 5))
         {
             rangeObj.ContentLength.Should().Be(4);
             using var rangeMs = new MemoryStream();
@@ -174,94 +297,85 @@ public partial class FileSystemStorageBackendTests
         }
 
         // CopyObjectAsync
-        await _backend.CreateBucketAsync("dest-files", null);
-        var copyResult = await _backend.CopyObjectAsync("files", "sample.txt", "dest-files", "copied.txt");
+        await _backend.CreateBucketService!.CreateBucketAsync("dest-files", null);
+        var copyResult = await _backend.CopyObjectService!.CopyObjectAsync("files", "sample.txt", "dest-files", "copied.txt");
         copyResult.ETag.Should().NotBeNullOrEmpty();
 
-        var copiedMeta = await _backend.GetObjectMetadataAsync("dest-files", "copied.txt");
+        var copiedMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("dest-files", "copied.txt");
         copiedMeta.Should().NotBeNull();
         copiedMeta!.Size.Should().Be(data.Length);
 
         // DeleteMultipleObjectsAsync
-        var deleteMultiple = new DeleteMultiple(false, new List<SharpS3.Models.Object> { new SharpS3.Models.Object("sample.txt", "v1") });
-        var deleteResult = await _backend.DeleteMultipleObjectsAsync("files", deleteMultiple);
+        var deleteMultiple = new DeleteMultiple(
+            false,
+            new List<SharpS3.Models.Object> { new SharpS3.Models.Object("sample.txt") });
+        var deleteResult = await _backend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("files", deleteMultiple);
         deleteResult.DeletedObjects.Count.Should().Be(1);
 
         // DeleteObjectAsync
-        await _backend.DeleteObjectAsync("dest-files", "copied.txt");
-        (await _backend.GetObjectMetadataAsync("dest-files", "copied.txt")).Should().BeNull();
+        await _backend.DeleteObjectService!.DeleteObjectAsync("dest-files", "copied.txt");
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("dest-files", "copied.txt")).Should().BeNull();
     }
 
     [TestMethod]
     public async Task Object_Tags_Acl_LegalHold_Retention_Restore()
     {
-        await _backend.CreateBucketAsync("obj-props", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("obj-props", null);
         using var ms = new MemoryStream(new byte[] { 1, 2, 3 });
-        await _backend.PutObjectAsync("obj-props", "item.bin", ms, 3, "application/octet-stream");
+        await _backend.PutObjectService!.PutObjectAsync("obj-props", "item.bin", ms, 3, "application/octet-stream");
 
         // Tags
-        var tags = await _backend.GetObjectTagsAsync("obj-props", "item.bin");
+        var tags = await _backend.GetObjectTagsService!.GetObjectTagsAsync("obj-props", "item.bin");
         tags.Should().NotBeNull();
         var newTags = new Tagging(new TagSet(new List<Tag> { new Tag("env", "staging") }));
-        await _backend.SetObjectTagsAsync("obj-props", "item.bin", newTags);
-        (await _backend.GetObjectTagsAsync("obj-props", "item.bin")).Tags.Tags.Should().Contain(t => t.Key == "env");
-        await _backend.DeleteObjectTagsAsync("obj-props", "item.bin");
+        await _backend.SetObjectTagsService!.SetObjectTagsAsync("obj-props", "item.bin", newTags);
+        (await _backend.GetObjectTagsService!.GetObjectTagsAsync("obj-props", "item.bin")).Tags.Tags.Should().Contain(t => t.Key == "env");
+        await _backend.DeleteObjectTagsService!.DeleteObjectTagsAsync("obj-props", "item.bin");
 
         // ACL
-        var acl = await _backend.GetObjectAclAsync("obj-props", "item.bin");
+        var acl = await _backend.GetObjectAclService!.GetObjectAclAsync("obj-props", "item.bin");
         acl.Should().NotBeNull();
-        await _backend.SetObjectAclAsync("obj-props", "item.bin", new AccessControlPolicy());
-        await _backend.DeleteObjectAclAsync("obj-props", "item.bin");
+        await _backend.SetObjectAclService!.SetObjectAclAsync("obj-props", "item.bin", new AccessControlPolicy());
+        await _backend.DeleteObjectAclService!.DeleteObjectAclAsync("obj-props", "item.bin");
 
-        // LegalHold
-        var lh = await _backend.GetLegalHoldAsync("obj-props", "item.bin");
-        lh.Status.Should().Be("OFF");
-        await _backend.SetLegalHoldAsync("obj-props", "item.bin", new LegalHold { Status = "ON" });
-        (await _backend.GetLegalHoldAsync("obj-props", "item.bin")).Status.Should().Be("ON");
-
-        // Retention
-        var ret = await _backend.GetRetentionAsync("obj-props", "item.bin");
-        ret.Should().NotBeNull();
-        await _backend.SetRetentionAsync("obj-props", "item.bin", new Retention(RetentionModeEnum.Compliance, DateTime.UtcNow.AddDays(30)));
-        var updatedRet = await _backend.GetRetentionAsync("obj-props", "item.bin");
-        updatedRet.Mode.Should().Be(RetentionModeEnum.Compliance);
-
-        // Restore
-        var restoreResult = await _backend.RestoreObjectAsync("obj-props", "item.bin", new RestoreRequest { Days = 5, Tier = RestoreTierEnum.Expedited });
-        restoreResult.Should().NotBeNull();
+        _backend.GetLegalHoldService.Should().BeNull();
+        _backend.SetLegalHoldService.Should().BeNull();
+        _backend.GetRetentionService.Should().BeNull();
+        _backend.SetRetentionService.Should().BeNull();
+        _backend.ObjectRestore.Should().BeNull();
     }
 
     [TestMethod]
     public async Task Multipart_Upload_Workflow()
     {
-        await _backend.CreateBucketAsync("multipart-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("multipart-bucket", null);
 
         // 1. Create upload
-        var init = await _backend.CreateMultipartUploadAsync("multipart-bucket", "large.bin");
+        var init = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("multipart-bucket", "large.bin");
         init.UploadId.Should().NotBeNullOrEmpty();
 
         // 2. UploadPartAsync
-        byte[] p1Bytes = Encoding.UTF8.GetBytes("Part 1 content data");
+        byte[] p1Bytes = new byte[5 * 1024 * 1024];
         using var p1Stream = new MemoryStream(p1Bytes);
-        string part1Etag = await _backend.UploadPartAsync("multipart-bucket", "large.bin", init.UploadId, 1, p1Stream, p1Bytes.Length);
+        string part1Etag = await _backend.UploadPartService!.UploadPartAsync("multipart-bucket", "large.bin", init.UploadId, 1, p1Stream, p1Bytes.Length);
         part1Etag.Should().NotBeNullOrEmpty();
 
         // 3. UploadPartCopyAsync from another existing object
         using var srcStream = new MemoryStream(Encoding.UTF8.GetBytes("Part 2 copied from src"));
-        await _backend.PutObjectAsync("multipart-bucket", "source.bin", srcStream, 22, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("multipart-bucket", "source.bin", srcStream, 22, "text/plain");
 
-        var copyPartResult = await _backend.UploadPartCopyAsync(
+        var copyPartResult = await _backend.UploadPartCopyService!.UploadPartCopyAsync(
             "multipart-bucket", "source.bin",
             "multipart-bucket", "large.bin",
             init.UploadId, 2, rangeStart: 0, rangeEnd: 10);
         copyPartResult.ETag.Should().NotBeNullOrEmpty();
 
         // 4. ListPartsAsync
-        var parts = await _backend.ListPartsAsync("multipart-bucket", "large.bin", init.UploadId);
+        var parts = await _backend.ListPartsService!.ListPartsAsync("multipart-bucket", "large.bin", init.UploadId);
         parts.Parts.Count.Should().Be(2);
 
         // 5. ListMultipartUploadsAsync
-        var uploads = await _backend.ListMultipartUploadsAsync("multipart-bucket");
+        var uploads = await _backend.ListMultipartUploadsService!.ListMultipartUploadsAsync("multipart-bucket");
         uploads.Uploads.Should().Contain(u => u.UploadId == init.UploadId);
 
         // 6. CompleteMultipartUploadAsync
@@ -273,38 +387,38 @@ public partial class FileSystemStorageBackendTests
                 new Part { PartNumber = 2, ETag = copyPartResult.ETag }
             }
         };
-        var completeResult = await _backend.CompleteMultipartUploadAsync("multipart-bucket", "large.bin", init.UploadId, complete);
+        var completeResult = await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("multipart-bucket", "large.bin", init.UploadId, complete);
         completeResult.ETag.Should().NotBeNullOrEmpty();
 
         // Verify the completed object exists
-        var meta = await _backend.GetObjectMetadataAsync("multipart-bucket", "large.bin");
+        var meta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("multipart-bucket", "large.bin");
         meta.Should().NotBeNull();
 
         // 7. Abort upload on new upload
-        var init2 = await _backend.CreateMultipartUploadAsync("multipart-bucket", "abandon.bin");
-        await _backend.AbortMultipartUploadAsync("multipart-bucket", "abandon.bin", init2.UploadId);
+        var init2 = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("multipart-bucket", "abandon.bin");
+        await _backend.AbortMultipartUploadService!.AbortMultipartUploadAsync("multipart-bucket", "abandon.bin", init2.UploadId);
     }
 
     [TestMethod]
     public async Task ListObjects_Pagination_Prefix_And_Versions()
     {
-        await _backend.CreateBucketAsync("list-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("list-bucket", null);
         for (int i = 0; i < 5; i++)
         {
             using var data = new MemoryStream(new byte[] { (byte)i });
-            await _backend.PutObjectAsync("list-bucket", $"prefix/file{i}.txt", data, 1, "text/plain");
+            await _backend.PutObjectService!.PutObjectAsync("list-bucket", $"prefix/file{i}.txt", data, 1, "text/plain");
         }
         using var rootData = new MemoryStream(new byte[] { 99 });
-        await _backend.PutObjectAsync("list-bucket", "rootfile.txt", rootData, 1, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("list-bucket", "rootfile.txt", rootData, 1, "text/plain");
 
         // ListObjects with prefix and delimiter
         var qParams = new Dictionary<string, string> { ["prefix"] = "prefix/", ["delimiter"] = "/" };
         var req = new S3Request("GET", "/list-bucket", qParams, new Dictionary<string, string[]>(), Stream.Null);
-        var listResult = await _backend.ListObjectsAsync("list-bucket", req);
+        var listResult = await _backend.ListObjectsService!.ListObjectsAsync("list-bucket", req);
         listResult.Contents.Count.Should().Be(5);
 
         // ListObjectVersionsAsync
-        var versions = await _backend.ListObjectVersionsAsync("list-bucket");
+        var versions = await _backend.ListObjectVersionsService!.ListObjectVersionsAsync("list-bucket");
         versions.Versions.Count.Should().BeGreaterThanOrEqualTo(6);
     }
 
@@ -346,7 +460,7 @@ public partial class FileSystemStorageBackendTests
         Directory.CreateDirectory(bucketDir);
 
         // 1. Successful write and read
-        var meta = new FileSystemStorageBackend.BucketMetadata
+        var meta = new BucketMetadata
         {
             Tags = new Tagging(new TagSet(new List<Tag> { new Tag("k", "v") }))
         };
@@ -361,16 +475,16 @@ public partial class FileSystemStorageBackendTests
         Directory.CreateDirectory(Path.Combine(conflictBucket, ".s3bucket.xml"));
 
         Action actDirect = () => _backend.WriteBucketMeta(conflictBucket, meta);
-        actDirect.Should().NotThrow();
+        actDirect.Should().Throw<IOException>();
 
         // 3. Public API SetBucketAclAsync triggers WriteBucketMeta with exception handling
-        await _backend.CreateBucketAsync("acl-err-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("acl-err-bucket", null);
         string bPath = Path.Combine(_tempDir, "acl-err-bucket");
         File.Delete(Path.Combine(bPath, ".s3bucket.xml"));
         Directory.CreateDirectory(Path.Combine(bPath, ".s3bucket.xml"));
 
-        var actApi = async () => await _backend.SetBucketAclAsync("acl-err-bucket", new AccessControlPolicy());
-        await actApi.Should().NotThrowAsync();
+        var actApi = async () => await _backend.SetBucketAclService!.SetBucketAclAsync("acl-err-bucket", new AccessControlPolicy());
+        await actApi.Should().ThrowAsync<IOException>();
     }
 
     [TestMethod]
@@ -379,7 +493,7 @@ public partial class FileSystemStorageBackendTests
         string objPath = Path.Combine(_tempDir, "test-write-ometa");
 
         // 1. Successful write and read
-        var meta = new FileSystemStorageBackend.FileMetadata
+        var meta = new FileMetadata
         {
             ContentType = "text/plain",
             ETag = "\"12345\""
@@ -395,30 +509,30 @@ public partial class FileSystemStorageBackendTests
         Directory.CreateDirectory(conflictObj + ".s3meta.xml");
 
         Action actDirect = () => _backend.WriteMeta(conflictObj, meta);
-        actDirect.Should().NotThrow();
+        actDirect.Should().Throw<IOException>();
 
         // 3. Public API SetObjectTagsAsync triggers WriteMeta with exception handling
-        await _backend.CreateBucketAsync("obj-err-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("obj-err-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("hello"));
-        await _backend.PutObjectAsync("obj-err-bucket", "item.txt", stream, 5, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("obj-err-bucket", "item.txt", stream, 5, "text/plain");
 
         string metaFilePath = Path.Combine(_tempDir, "obj-err-bucket", "item.txt.s3meta.xml");
         File.Delete(metaFilePath);
         Directory.CreateDirectory(metaFilePath);
 
-        var actApi = async () => await _backend.SetObjectTagsAsync(
+        var actApi = async () => await _backend.SetObjectTagsService!.SetObjectTagsAsync(
             "obj-err-bucket",
             "item.txt",
             new Tagging(new TagSet(new List<Tag> { new Tag("env", "test") })));
-        await actApi.Should().NotThrowAsync();
+        await actApi.Should().ThrowAsync<IOException>();
     }
 
     [TestMethod]
     public async Task DeleteObjectAsync_PruneEmptyParentDirectories_WhenDirectoryDeleteThrowsAndDirectoryStillExists_HandlesExceptionAndBreaks()
     {
-        await _backend.CreateBucketAsync("prune-err-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("prune-err-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("content"));
-        await _backend.PutObjectAsync("prune-err-bucket", "dir1/dir2/file.txt", stream, 7, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("prune-err-bucket", "dir1/dir2/file.txt", stream, 7, "text/plain");
 
         string dir2Path = Path.Combine(_tempDir, "prune-err-bucket", "dir1", "dir2");
         string filePath = Path.Combine(dir2Path, "file.txt");
@@ -427,7 +541,7 @@ public partial class FileSystemStorageBackendTests
         _backend.DirectoryDeleter = dir => throw new IOException("Locked directory or access denied");
         try
         {
-            var act = async () => await _backend.DeleteObjectAsync("prune-err-bucket", "dir1/dir2/file.txt");
+            var act = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("prune-err-bucket", "dir1/dir2/file.txt");
             await act.Should().NotThrowAsync();
 
             File.Exists(filePath).Should().BeFalse();
@@ -443,9 +557,9 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task DeleteObjectAsync_PruneEmptyParentDirectories_WhenDirectoryDeleteThrowsAndDirectoryNoLongerExists_ContinuesPruningParent()
     {
-        await _backend.CreateBucketAsync("prune-deleted-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("prune-deleted-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("content"));
-        await _backend.PutObjectAsync("prune-deleted-bucket", "p1/p2/file.txt", stream, 7, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("prune-deleted-bucket", "p1/p2/file.txt", stream, 7, "text/plain");
 
         string p2Path = Path.Combine(_tempDir, "prune-deleted-bucket", "p1", "p2");
         string p1Path = Path.Combine(_tempDir, "prune-deleted-bucket", "p1");
@@ -465,7 +579,7 @@ public partial class FileSystemStorageBackendTests
 
         try
         {
-            var act = async () => await _backend.DeleteObjectAsync("prune-deleted-bucket", "p1/p2/file.txt");
+            var act = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("prune-deleted-bucket", "p1/p2/file.txt");
             await act.Should().NotThrowAsync();
 
             Directory.Exists(p2Path).Should().BeFalse();
@@ -482,15 +596,15 @@ public partial class FileSystemStorageBackendTests
     {
         if (!OperatingSystem.IsWindows()) return;
 
-        await _backend.CreateBucketAsync("ro-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("ro-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("content"));
-        await _backend.PutObjectAsync("ro-bucket", "ro-parent/ro-child/file.txt", stream, 7, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("ro-bucket", "ro-parent/ro-child/file.txt", stream, 7, "text/plain");
 
         string childDir = Path.Combine(_tempDir, "ro-bucket", "ro-parent", "ro-child");
         File.SetAttributes(childDir, FileAttributes.ReadOnly);
         try
         {
-            var act = async () => await _backend.DeleteObjectAsync("ro-bucket", "ro-parent/ro-child/file.txt");
+            var act = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("ro-bucket", "ro-parent/ro-child/file.txt");
             await act.Should().NotThrowAsync();
 
             Directory.Exists(childDir).Should().BeTrue();
@@ -504,7 +618,7 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task PruneEmptyParentDirectories_DirectCall_PrunesEmptyHierarchySuccessfully()
     {
-        await _backend.CreateBucketAsync("direct-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("direct-bucket", null);
         string nestedDir = Path.Combine(_tempDir, "direct-bucket", "a", "b", "c");
         Directory.CreateDirectory(nestedDir);
 
@@ -518,18 +632,18 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task DeleteObjectAsync_DirectoryKey_WhenDirectoryDeleteThrows_HandlesExceptionGracefully()
     {
-        await _backend.CreateBucketAsync("dirkey-err-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("dirkey-err-bucket", null);
         string folderPath = Path.Combine(_tempDir, "dirkey-err-bucket", "folder");
         Directory.CreateDirectory(folderPath);
 
         using var stream = new MemoryStream(Array.Empty<byte>());
-        await _backend.PutObjectAsync("dirkey-err-bucket", "folder/", stream, 0, "application/x-directory");
+        await _backend.PutObjectService!.PutObjectAsync("dirkey-err-bucket", "folder/", stream, 0, "application/x-directory");
 
         _backend.DirectoryDeleter = dir => throw new IOException("Locked directory or access denied");
         try
         {
-            var act = async () => await _backend.DeleteObjectAsync("dirkey-err-bucket", "folder/");
-            await act.Should().NotThrowAsync();
+            var act = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("dirkey-err-bucket", "folder/");
+            await act.Should().ThrowAsync<IOException>();
 
             Directory.Exists(folderPath).Should().BeTrue();
         }
@@ -544,18 +658,18 @@ public partial class FileSystemStorageBackendTests
     {
         if (!OperatingSystem.IsWindows()) return;
 
-        await _backend.CreateBucketAsync("dirkey-ro-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("dirkey-ro-bucket", null);
         string folderPath = Path.Combine(_tempDir, "dirkey-ro-bucket", "ro-folder");
         Directory.CreateDirectory(folderPath);
 
         using var stream = new MemoryStream(Array.Empty<byte>());
-        await _backend.PutObjectAsync("dirkey-ro-bucket", "ro-folder/", stream, 0, "application/x-directory");
+        await _backend.PutObjectService!.PutObjectAsync("dirkey-ro-bucket", "ro-folder/", stream, 0, "application/x-directory");
 
         File.SetAttributes(folderPath, FileAttributes.ReadOnly);
         try
         {
-            var act = async () => await _backend.DeleteObjectAsync("dirkey-ro-bucket", "ro-folder/");
-            await act.Should().NotThrowAsync();
+            var act = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("dirkey-ro-bucket", "ro-folder/");
+            await act.Should().ThrowAsync<IOException>();
 
             Directory.Exists(folderPath).Should().BeTrue();
         }
@@ -571,117 +685,102 @@ public partial class FileSystemStorageBackendTests
         string nonBucket = "non-existent-bucket-" + Guid.NewGuid().ToString("N");
         var req = new S3Request("GET", "/", null!, null!, Stream.Null);
 
-        (await new Func<Task>(() => _backend.DeleteBucketAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.DeleteBucketService!.DeleteBucketAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.GetBucketLocationAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetBucketLocationService!.GetBucketLocationAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.ListObjectsAsync(nonBucket, req)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.ListObjectsService!.ListObjectsAsync(nonBucket, req)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.ListObjectVersionsAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.ListObjectVersionsService!.ListObjectVersionsAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.GetBucketAclAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetBucketAclService!.GetBucketAclAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.SetBucketAclAsync(nonBucket, new AccessControlPolicy())).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.SetBucketAclService!.SetBucketAclAsync(nonBucket, new AccessControlPolicy())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.DeleteBucketAclAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.DeleteBucketAclService!.DeleteBucketAclAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.GetBucketTagsAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetBucketTagsService!.GetBucketTagsAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.SetBucketTagsAsync(nonBucket, new Tagging())).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.SetBucketTagsService!.SetBucketTagsAsync(nonBucket, new Tagging())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.DeleteBucketTagsAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.DeleteBucketTagsService!.DeleteBucketTagsAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.GetBucketVersioningAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetBucketVersioningService!.GetBucketVersioningAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.SetBucketVersioningAsync(nonBucket, new VersioningConfiguration())).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.SetBucketVersioningService!.SetBucketVersioningAsync(nonBucket, new VersioningConfiguration())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.GetBucketWebsiteAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetBucketWebsiteService!.GetBucketWebsiteAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.SetBucketWebsiteAsync(nonBucket, new WebsiteConfiguration())).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.SetBucketWebsiteService!.SetBucketWebsiteAsync(nonBucket, new WebsiteConfiguration())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.DeleteBucketWebsiteAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.DeleteBucketWebsiteService!.DeleteBucketWebsiteAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.GetBucketLoggingAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetBucketLoggingService!.GetBucketLoggingAsync(nonBucket)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
 
-        (await new Func<Task>(() => _backend.SetBucketLoggingAsync(nonBucket, new BucketLoggingStatus())).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.SetBucketLoggingService!.SetBucketLoggingAsync(nonBucket, new BucketLoggingStatus())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
     }
 
     [TestMethod]
     public async Task Object_NonExistent_ThrowsNoSuchKey_AllOperations()
     {
-        await _backend.CreateBucketAsync("err-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("err-bucket", null);
         string missingKey = "missing-key.txt";
 
-        (await new Func<Task>(() => _backend.GetObjectAsync("err-bucket", "missing-dir/")).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetObjectService!.GetObjectAsync("err-bucket", "missing-dir/")).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.CopyObjectAsync("err-bucket", missingKey, "err-bucket", "dest.txt")).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.CopyObjectService!.CopyObjectAsync("err-bucket", missingKey, "err-bucket", "dest.txt")).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.GetObjectTagsAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetObjectTagsService!.GetObjectTagsAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.SetObjectTagsAsync("err-bucket", missingKey, new Tagging())).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.SetObjectTagsService!.SetObjectTagsAsync("err-bucket", missingKey, new Tagging())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.DeleteObjectTagsAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.DeleteObjectTagsService!.DeleteObjectTagsAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.GetLegalHoldAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.GetObjectAclService!.GetObjectAclAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.SetLegalHoldAsync("err-bucket", missingKey, new LegalHold("ON"))).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.SetObjectAclService!.SetObjectAclAsync("err-bucket", missingKey, new AccessControlPolicy())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.GetRetentionAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.DeleteObjectAclService!.DeleteObjectAclAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        (await new Func<Task>(() => _backend.SetRetentionAsync("err-bucket", missingKey, new Retention())).Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
-
-        (await new Func<Task>(() => _backend.GetObjectAclAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
-
-        (await new Func<Task>(() => _backend.SetObjectAclAsync("err-bucket", missingKey, new AccessControlPolicy())).Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
-
-        (await new Func<Task>(() => _backend.DeleteObjectAclAsync("err-bucket", missingKey)).Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
-
-        (await new Func<Task>(() => _backend.RestoreObjectAsync("err-bucket", missingKey, new RestoreRequest())).Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
-
-        (await new Func<Task>(() => _backend.UploadPartCopyAsync("err-bucket", missingKey, "err-bucket", "dest.txt", "dummyUploadId", 1)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.UploadPartCopyService!.UploadPartCopyAsync("err-bucket", missingKey, "err-bucket", "dest.txt", "dummyUploadId", 1)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
     }
 
     [TestMethod]
     public async Task Range_And_Copy_EdgeCases()
     {
-        await _backend.CreateBucketAsync("range-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("range-bucket", null);
         byte[] bytes = Encoding.UTF8.GetBytes("0123456789ABCDEF");
         using var ms = new MemoryStream(bytes);
-        await _backend.PutObjectAsync("range-bucket", "test.bin", ms, bytes.Length, "application/octet-stream");
+        await _backend.PutObjectService!.PutObjectAsync("range-bucket", "test.bin", ms, bytes.Length, "application/octet-stream");
 
         // 1. GetObjectAsync with only rangeStart (rangeEnd = null)
-        var p1 = await _backend.GetObjectAsync("range-bucket", "test.bin", rangeStart: 10, rangeEnd: null);
+        var p1 = await _backend.GetObjectService!.GetObjectAsync("range-bucket", "test.bin", rangeStart: 10, rangeEnd: null);
         using (p1.Stream)
         {
             p1.ContentLength.Should().Be(6); // 16 - 10 = 6 bytes
@@ -690,7 +789,7 @@ public partial class FileSystemStorageBackendTests
         }
 
         // 2. GetObjectAsync with only rangeEnd (rangeStart = null)
-        var p2 = await _backend.GetObjectAsync("range-bucket", "test.bin", rangeStart: null, rangeEnd: 5);
+        var p2 = await _backend.GetObjectService!.GetObjectAsync("range-bucket", "test.bin", rangeStart: null, rangeEnd: 5);
         using (p2.Stream)
         {
             p2.ContentLength.Should().Be(6); // 0 to 5 = 6 bytes
@@ -699,29 +798,29 @@ public partial class FileSystemStorageBackendTests
         }
 
         // 3. UploadPartCopyAsync range validations
-        var up = await _backend.CreateMultipartUploadAsync("range-bucket", "mp-dest.bin");
+        var up = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("range-bucket", "mp-dest.bin");
 
         // start < 0
-        (await new Func<Task>(() => _backend.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: -1, rangeEnd: 5))
+        (await new Func<Task>(() => _backend.UploadPartCopyService!.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: -1, rangeEnd: 5))
             .Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidRange);
 
         // start > end
-        (await new Func<Task>(() => _backend.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: 8, rangeEnd: 4))
+        (await new Func<Task>(() => _backend.UploadPartCopyService!.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: 8, rangeEnd: 4))
             .Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidRange);
 
         // start >= srcLength
-        (await new Func<Task>(() => _backend.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: 100, rangeEnd: 200))
+        (await new Func<Task>(() => _backend.UploadPartCopyService!.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: 100, rangeEnd: 200))
             .Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.InvalidRange);
 
         // end >= srcLength (clamped)
-        var copyPartRes = await _backend.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: 10, rangeEnd: 999);
+        var copyPartRes = await _backend.UploadPartCopyService!.UploadPartCopyAsync("range-bucket", "test.bin", "range-bucket", "mp-dest.bin", up.UploadId, 1, rangeStart: 10, rangeEnd: 999);
         copyPartRes.ETag.Should().NotBeNullOrEmpty();
     }
 
     [TestMethod]
     public async Task Metadata_Serialization_And_Prefix_Tests()
     {
-        await _backend.CreateBucketAsync("meta-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("meta-bucket", null);
 
         // Object with user metadata keys that already start with x-amz-meta- and some that do not
         var userMeta = new Dictionary<string, string>
@@ -731,17 +830,17 @@ public partial class FileSystemStorageBackendTests
         };
         byte[] bytes = Encoding.UTF8.GetBytes("meta-content");
         using var ms = new MemoryStream(bytes);
-        await _backend.PutObjectAsync("meta-bucket", "obj.txt", ms, bytes.Length, "text/plain", userMeta);
+        await _backend.PutObjectService!.PutObjectAsync("meta-bucket", "obj.txt", ms, bytes.Length, "text/plain", userMeta);
 
         // Verify headers in both full and range GetObject
-        var fullPayload = await _backend.GetObjectAsync("meta-bucket", "obj.txt");
+        var fullPayload = await _backend.GetObjectService!.GetObjectAsync("meta-bucket", "obj.txt");
         using (fullPayload.Stream)
         {
             fullPayload.Headers["x-amz-meta-custom"].Should().Be("val1");
             fullPayload.Headers["x-amz-meta-another"].Should().Be("val2");
         }
 
-        var rangePayload = await _backend.GetObjectAsync("meta-bucket", "obj.txt", 0, 4);
+        var rangePayload = await _backend.GetObjectService!.GetObjectAsync("meta-bucket", "obj.txt", 0, 4);
         using (rangePayload.Stream)
         {
             rangePayload.Headers["x-amz-meta-custom"].Should().Be("val1");
@@ -750,32 +849,30 @@ public partial class FileSystemStorageBackendTests
 
         // Directory object with metadata
         using var dirStream = new MemoryStream(Array.Empty<byte>());
-        await _backend.PutObjectAsync("meta-bucket", "sub/", dirStream, 0, "application/x-directory", userMeta);
-        var dirPayload = await _backend.GetObjectAsync("meta-bucket", "sub/");
+        await _backend.PutObjectService!.PutObjectAsync("meta-bucket", "sub/", dirStream, 0, "application/x-directory", userMeta);
+        var dirPayload = await _backend.GetObjectService!.GetObjectAsync("meta-bucket", "sub/");
         dirPayload.Headers["x-amz-meta-custom"].Should().Be("val1");
         dirPayload.Headers["x-amz-meta-another"].Should().Be("val2");
 
         // Object with metadata file on disk, but with null Tags, LegalHold, Retention, Acl
-        var retrievedTags = await _backend.GetObjectTagsAsync("meta-bucket", "obj.txt");
+        var retrievedTags = await _backend.GetObjectTagsService!.GetObjectTagsAsync("meta-bucket", "obj.txt");
         retrievedTags.Should().NotBeNull();
-        retrievedTags.Tags.Should().BeNull();
-        (await _backend.GetLegalHoldAsync("meta-bucket", "obj.txt")).Status.Should().Be("OFF");
-        (await _backend.GetRetentionAsync("meta-bucket", "obj.txt")).Mode.Should().Be(RetentionModeEnum.None);
-        (await _backend.GetObjectAclAsync("meta-bucket", "obj.txt")).Acl.Should().NotBeNull();
+        retrievedTags.Tags.Tags.Should().BeEmpty();
+        (await _backend.GetObjectAclService!.GetObjectAclAsync("meta-bucket", "obj.txt")).Acl.Should().NotBeNull();
 
         // DeleteObjectTagsAsync and DeleteObjectAclAsync when meta exists
-        await _backend.DeleteObjectTagsAsync("meta-bucket", "obj.txt");
-        await _backend.DeleteObjectAclAsync("meta-bucket", "obj.txt");
+        await _backend.DeleteObjectTagsService!.DeleteObjectTagsAsync("meta-bucket", "obj.txt");
+        await _backend.DeleteObjectAclService!.DeleteObjectAclAsync("meta-bucket", "obj.txt");
 
         // FileMetadata class direct unit test for UserMetadata null branches
-        var fileMeta = new FileSystemStorageBackend.FileMetadata();
+        var fileMeta = new FileMetadata();
         fileMeta.UserMetadata = null!;
         fileMeta.UserMetadataEntries.Should().BeEmpty();
 
         fileMeta.UserMetadataEntries = new[]
         {
-            new FileSystemStorageBackend.MetadataEntry { Key = "k1", Value = null! },
-            new FileSystemStorageBackend.MetadataEntry { Key = null!, Value = "ignored" }
+            new MetadataEntry { Key = "k1", Value = null! },
+            new MetadataEntry { Key = null!, Value = "ignored" }
         };
         fileMeta.UserMetadata.Should().ContainKey("k1");
         fileMeta.UserMetadata["k1"].Should().Be(string.Empty);
@@ -784,148 +881,136 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task Multipart_And_Directory_EdgeCases()
     {
-        await _backend.CreateBucketAsync("edge-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("edge-bucket", null);
 
         // UploadPartAsync & ListPartsAsync on missing uploadId
         string badUploadId = "non-existent-upload-id";
         using var dummyStream = new MemoryStream(new byte[] { 1, 2, 3 });
-        (await new Func<Task>(() => _backend.UploadPartAsync("edge-bucket", "k", badUploadId, 1, dummyStream, 3)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.UploadPartService!.UploadPartAsync("edge-bucket", "k", badUploadId, 1, dummyStream, 3)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
-        (await new Func<Task>(() => _backend.ListPartsAsync("edge-bucket", "k", badUploadId)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.ListPartsService!.ListPartsAsync("edge-bucket", "k", badUploadId)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         // ListPartsAsync where .part exists without .etag file
-        var upload = await _backend.CreateMultipartUploadAsync("edge-bucket", "k");
+        var upload = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("edge-bucket", "k");
         using var partMs = new MemoryStream(new byte[] { 1, 2, 3 });
-        await _backend.UploadPartAsync("edge-bucket", "k", upload.UploadId, 1, partMs, 3);
+        await _backend.UploadPartService!.UploadPartAsync("edge-bucket", "k", upload.UploadId, 1, partMs, 3);
 
         // Manually delete the .etag file
-        string partPath = Path.Combine(_tempDir, ".uploads", upload.UploadId, "1.part");
+        string partPath = Path.Combine(_uploadsDir, upload.UploadId, "1.part");
         string etagPath = partPath + ".etag";
         if (File.Exists(etagPath)) File.Delete(etagPath);
 
-        var listParts = await _backend.ListPartsAsync("edge-bucket", "k", upload.UploadId);
+        var listParts = await _backend.ListPartsService!.ListPartsAsync("edge-bucket", "k", upload.UploadId);
         listParts.Parts.Should().ContainSingle(p => p.PartNumber == 1 && p.ETag == "\"\"");
 
         // CopyObjectAsync directory to directory
         using var emptyMs = new MemoryStream(Array.Empty<byte>());
-        await _backend.PutObjectAsync("edge-bucket", "srcdir/", emptyMs, 0, "application/x-directory");
-        var copyRes = await _backend.CopyObjectAsync("edge-bucket", "srcdir/", "edge-bucket", "destdir/");
+        await _backend.PutObjectService!.PutObjectAsync("edge-bucket", "srcdir/", emptyMs, 0, "application/x-directory");
+        var copyRes = await _backend.CopyObjectService!.CopyObjectAsync("edge-bucket", "srcdir/", "edge-bucket", "destdir/");
         copyRes.ETag.Should().Be("\"d41d8cd98f00b204e9800998ecf8427e\"");
 
         // CopyObjectAsync directory with custom metadata
         var dirCustomMeta = new Dictionary<string, string> { ["dir-key"] = "dir-val" };
-        var copyDirRes = await _backend.CopyObjectAsync("edge-bucket", "srcdir/", "edge-bucket", "destdir-meta/", dirCustomMeta);
+        var copyDirRes = await _backend.CopyObjectWithMetadataService!.CopyObjectAsync("edge-bucket", "srcdir/", "edge-bucket", "destdir-meta/", dirCustomMeta);
         copyDirRes.Should().NotBeNull();
-        var destDirMeta = await _backend.GetObjectMetadataAsync("edge-bucket", "destdir-meta/");
+        var destDirMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("edge-bucket", "destdir-meta/");
         destDirMeta!.Metadata.Should().ContainKey("dir-key");
 
         // CopyObjectAsync file with custom metadata
         using var fileMs = new MemoryStream(new byte[] { 1, 2, 3 });
-        await _backend.PutObjectAsync("edge-bucket", "source-file.txt", fileMs, 3, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("edge-bucket", "source-file.txt", fileMs, 3, "text/plain");
         var fileCustomMeta = new Dictionary<string, string> { ["file-key"] = "file-val" };
-        var copyFileRes = await _backend.CopyObjectAsync("edge-bucket", "source-file.txt", "edge-bucket", "dest-file-meta.txt", fileCustomMeta);
+        var copyFileRes = await _backend.CopyObjectWithMetadataService!.CopyObjectAsync("edge-bucket", "source-file.txt", "edge-bucket", "dest-file-meta.txt", fileCustomMeta);
         copyFileRes.Should().NotBeNull();
-        var destFileMeta = await _backend.GetObjectMetadataAsync("edge-bucket", "dest-file-meta.txt");
+        var destFileMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("edge-bucket", "dest-file-meta.txt");
         destFileMeta!.Metadata.Should().ContainKey("file-key");
 
         // GetObjectMetadataAsync for non-existent directory
-        var nonExistentDirMeta = await _backend.GetObjectMetadataAsync("edge-bucket", "no-such-dir/");
+        var nonExistentDirMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("edge-bucket", "no-such-dir/");
         nonExistentDirMeta.Should().BeNull();
 
         // DeleteMultipleObjectsAsync with null request or empty objects
-        var delNullRes = await _backend.DeleteMultipleObjectsAsync("edge-bucket", null!);
+        var delNullRes = await _backend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("edge-bucket", null!);
         delNullRes.DeletedObjects.Should().BeEmpty();
 
-        var delNullObjectsRes = await _backend.DeleteMultipleObjectsAsync("edge-bucket", new DeleteMultiple());
+        var delNullObjectsRes = await _backend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("edge-bucket", new DeleteMultiple());
         delNullObjectsRes.DeletedObjects.Should().BeEmpty();
     }
 
     [TestMethod]
     public async Task More_EdgeCases_For_BranchCoverage()
     {
-        await _backend.CreateBucketAsync("edge2-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("edge2-bucket", null);
 
         // 1. Set & Get Tags, LegalHold, Retention, Acl (exercising meta != null && property != null)
         byte[] b = Encoding.UTF8.GetBytes("edge2");
         using var ms = new MemoryStream(b);
-        await _backend.PutObjectAsync("edge2-bucket", "obj2.txt", ms, b.Length, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("edge2-bucket", "obj2.txt", ms, b.Length, "text/plain");
 
         // Object with NO meta file on disk: test Set on fresh object (ReadMeta returns null branch)
         string freshKey = "fresh.txt";
         using var msFresh = new MemoryStream(b);
-        await _backend.PutObjectAsync("edge2-bucket", freshKey, msFresh, b.Length, "text/plain");
-        string lhKey = "fresh-lh.txt";
-        using (var msLh = new MemoryStream(b)) await _backend.PutObjectAsync("edge2-bucket", lhKey, msLh, b.Length, "text/plain");
-        string lhMeta = Path.Combine(_tempDir, "edge2-bucket", lhKey + ".s3meta.xml");
-        if (File.Exists(lhMeta)) File.Delete(lhMeta);
-        await _backend.SetLegalHoldAsync("edge2-bucket", lhKey, new LegalHold("ON"));
-        (await _backend.GetLegalHoldAsync("edge2-bucket", lhKey)).Status.Should().Be("ON");
-
-        string retKey = "fresh-ret.txt";
-        using (var msRet = new MemoryStream(b)) await _backend.PutObjectAsync("edge2-bucket", retKey, msRet, b.Length, "text/plain");
-        string retMeta = Path.Combine(_tempDir, "edge2-bucket", retKey + ".s3meta.xml");
-        if (File.Exists(retMeta)) File.Delete(retMeta);
-        await _backend.SetRetentionAsync("edge2-bucket", retKey, new Retention { Mode = RetentionModeEnum.Governance });
-        (await _backend.GetRetentionAsync("edge2-bucket", retKey)).Mode.Should().Be(RetentionModeEnum.Governance);
-
+        await _backend.PutObjectService!.PutObjectAsync("edge2-bucket", freshKey, msFresh, b.Length, "text/plain");
         string aclKey = "fresh-acl.txt";
-        using (var msAcl = new MemoryStream(b)) await _backend.PutObjectAsync("edge2-bucket", aclKey, msAcl, b.Length, "text/plain");
+        using (var msAcl = new MemoryStream(b)) await _backend.PutObjectService!.PutObjectAsync("edge2-bucket", aclKey, msAcl, b.Length, "text/plain");
         string aclMeta = Path.Combine(_tempDir, "edge2-bucket", aclKey + ".s3meta.xml");
         if (File.Exists(aclMeta)) File.Delete(aclMeta);
-        await _backend.SetObjectAclAsync("edge2-bucket", aclKey, new AccessControlPolicy(new Owner("id", "name"), new AccessControlList()));
-        (await _backend.GetObjectAclAsync("edge2-bucket", aclKey)).Owner.ID.Should().Be("id");
+        await _backend.SetObjectAclService!.SetObjectAclAsync("edge2-bucket", aclKey, new AccessControlPolicy(new Owner("id", "name"), new AccessControlList()));
+        (await _backend.GetObjectAclService!.GetObjectAclAsync("edge2-bucket", aclKey)).Owner.ID.Should().Be("id");
 
         var tags = new Tagging(new TagSet(new List<Tag> { new Tag("k", "v") }));
-        await _backend.SetObjectTagsAsync("edge2-bucket", aclKey, tags);
-        (await _backend.GetObjectTagsAsync("edge2-bucket", aclKey)).Tags.Tags.Should().ContainSingle();
+        await _backend.SetObjectTagsService!.SetObjectTagsAsync("edge2-bucket", aclKey, tags);
+        (await _backend.GetObjectTagsService!.GetObjectTagsAsync("edge2-bucket", aclKey)).Tags.Tags.Should().ContainSingle();
 
         // 2. GetObjectAsync and ListObjectVersionsAsync on file without .s3meta.xml
         string noMetaKey = "no-meta.txt";
         using var msNoMeta = new MemoryStream(b);
-        await _backend.PutObjectAsync("edge2-bucket", noMetaKey, msNoMeta, b.Length, null);
+        await _backend.PutObjectService!.PutObjectAsync("edge2-bucket", noMetaKey, msNoMeta, b.Length, null);
         string noMetaFilePath = Path.Combine(_tempDir, "edge2-bucket", noMetaKey + ".s3meta.xml");
         if (File.Exists(noMetaFilePath)) File.Delete(noMetaFilePath);
 
-        var pNoMeta = await _backend.GetObjectAsync("edge2-bucket", noMetaKey);
+        var pNoMeta = await _backend.GetObjectService!.GetObjectAsync("edge2-bucket", noMetaKey);
         using (pNoMeta.Stream) { pNoMeta.ContentType.Should().Be(Constants.ContentTypeOctetStream); }
 
-        var pRangeNoMeta = await _backend.GetObjectAsync("edge2-bucket", noMetaKey, 0, 2);
+        var pRangeNoMeta = await _backend.GetObjectService!.GetObjectAsync("edge2-bucket", noMetaKey, 0, 2);
         using (pRangeNoMeta.Stream) { pRangeNoMeta.ContentType.Should().Be(Constants.ContentTypeOctetStream); }
 
-        var versions = await _backend.ListObjectVersionsAsync("edge2-bucket");
+        var versions = await _backend.ListObjectVersionsService!.ListObjectVersionsAsync("edge2-bucket");
         versions.Versions.Should().Contain(v => v.Key == noMetaKey);
 
         // CopyObjectAsync from source with no meta
-        await _backend.CopyObjectAsync("edge2-bucket", noMetaKey, "edge2-bucket", "copied-no-meta.txt");
+        await _backend.CopyObjectService!.CopyObjectAsync("edge2-bucket", noMetaKey, "edge2-bucket", "copied-no-meta.txt");
 
         // 3. PutObjectAsync directory without metadata
         using var emptyDirStream = new MemoryStream(Array.Empty<byte>());
-        await _backend.PutObjectAsync("edge2-bucket", "nullmeta-dir/", emptyDirStream, 0, null, null);
-        var dirMeta = await _backend.GetObjectMetadataAsync("edge2-bucket", "nullmeta-dir/");
+        await _backend.PutObjectService!.PutObjectAsync("edge2-bucket", "nullmeta-dir/", emptyDirStream, 0, null, null);
+        var dirMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("edge2-bucket", "nullmeta-dir/");
         dirMeta.Should().NotBeNull();
 
         // Directory without .s3meta.xml: delete meta and call GetObject & ListObjects
         string dirMetaPath = Path.Combine(_tempDir, "edge2-bucket", "nullmeta-dir.s3meta.xml");
         if (File.Exists(dirMetaPath)) File.Delete(dirMetaPath);
 
-        var dirPayload = await _backend.GetObjectAsync("edge2-bucket", "nullmeta-dir/");
+        var dirPayload = await _backend.GetObjectService!.GetObjectAsync("edge2-bucket", "nullmeta-dir/");
         dirPayload.ContentType.Should().Be("application/x-directory");
 
         // CopyObjectAsync directory to directory when source directory has no metadata
-        await _backend.CopyObjectAsync("edge2-bucket", "nullmeta-dir/", "edge2-bucket", "dest-nullmeta-dir/");
+        await _backend.CopyObjectService!.CopyObjectAsync("edge2-bucket", "nullmeta-dir/", "edge2-bucket", "dest-nullmeta-dir/");
 
         // 4. Corrupted XML files handling
         string bucketMetaFile = Path.Combine(_tempDir, "edge2-bucket", ".s3bucket.xml");
         File.WriteAllText(bucketMetaFile, "<INVALID XML");
-        var bMeta = _backend.ReadBucketMeta(Path.Combine(_tempDir, "edge2-bucket"));
-        bMeta.Should().NotBeNull();
+        Action readBucketMeta = () => _backend.ReadBucketMeta(Path.Combine(_tempDir, "edge2-bucket"));
+        readBucketMeta.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.InternalError);
 
         string corruptObjMeta = Path.Combine(_tempDir, "edge2-bucket", "corrupt.txt.s3meta.xml");
         File.WriteAllText(corruptObjMeta, "<INVALID XML");
-        var oMeta = _backend.ReadMeta(Path.Combine(_tempDir, "edge2-bucket", "corrupt.txt"));
-        oMeta.Should().BeNull();
+        Action readObjectMeta = () => _backend.ReadMeta(Path.Combine(_tempDir, "edge2-bucket", "corrupt.txt"));
+        readObjectMeta.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.InternalError);
     }
 
     [TestMethod]
@@ -948,21 +1033,21 @@ public partial class FileSystemStorageBackendTests
 
         foreach (var badBucket in invalidBucketNames)
         {
-            (await new Func<Task>(() => _backend.BucketExistsAsync(badBucket)).Should().ThrowAsync<S3Exception>())
+            (await new Func<Task>(() => _backend.BucketExistsService!.BucketExistsAsync(badBucket)).Should().ThrowAsync<S3Exception>())
                 .Which.Error.Code.Should().Be(ErrorCode.InvalidBucketName);
 
-            (await new Func<Task>(() => _backend.CreateBucketAsync(badBucket, null)).Should().ThrowAsync<S3Exception>())
+            (await new Func<Task>(() => _backend.CreateBucketService!.CreateBucketAsync(badBucket, null)).Should().ThrowAsync<S3Exception>())
                 .Which.Error.Code.Should().Be(ErrorCode.InvalidBucketName);
 
-            (await new Func<Task>(() => _backend.ListMultipartUploadsAsync(badBucket)).Should().ThrowAsync<S3Exception>())
+            (await new Func<Task>(() => _backend.ListMultipartUploadsService!.ListMultipartUploadsAsync(badBucket)).Should().ThrowAsync<S3Exception>())
                 .Which.Error.Code.Should().Be(ErrorCode.InvalidBucketName);
 
-            (await new Func<Task>(() => _backend.CreateMultipartUploadAsync(badBucket, "key")).Should().ThrowAsync<S3Exception>())
+            (await new Func<Task>(() => _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync(badBucket, "key")).Should().ThrowAsync<S3Exception>())
                 .Which.Error.Code.Should().Be(ErrorCode.InvalidBucketName);
         }
 
-        // 2. Path traversal defense throws InvalidRequest
-        await _backend.CreateBucketAsync("trav-bucket", null);
+        // 2. Dot-dot segments are encoded as literal S3 key segments.
+        await _backend.CreateBucketService!.CreateBucketAsync("trav-bucket", null);
         string[] traversalKeys = new[]
         {
             "../outside.txt",
@@ -973,19 +1058,17 @@ public partial class FileSystemStorageBackendTests
 
         foreach (var badKey in traversalKeys)
         {
-            (await new Func<Task>(() => _backend.GetObjectAsync("trav-bucket", badKey)).Should().ThrowAsync<S3Exception>())
-                .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
+            (await new Func<Task>(() => _backend.GetObjectService!.GetObjectAsync("trav-bucket", badKey)).Should().ThrowAsync<S3Exception>())
+                .Which.Error.Code.Should().Be(ErrorCode.NoSuchKey);
 
             using var s = new MemoryStream(new byte[] { 1 });
-            (await new Func<Task>(() => _backend.PutObjectAsync("trav-bucket", badKey, s, 1, "text/plain")).Should().ThrowAsync<S3Exception>())
-                .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
-
-            (await new Func<Task>(() => _backend.DeleteObjectAsync("trav-bucket", badKey)).Should().ThrowAsync<S3Exception>())
-                .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
+            await _backend.PutObjectService!.PutObjectAsync("trav-bucket", badKey, s, 1, "text/plain");
+            (await _backend.GetObjectService!.GetObjectAsync("trav-bucket", badKey)).Dispose();
+            await _backend.DeleteObjectService!.DeleteObjectAsync("trav-bucket", badKey);
         }
 
         // Key = "" resolves to bucket path and triggers fullPath.Equals(bPath) branch
-        var emptyKeyMeta = await _backend.GetObjectMetadataAsync("trav-bucket", "");
+        var emptyKeyMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("trav-bucket", "");
         emptyKeyMeta.Should().NotBeNull();
         emptyKeyMeta!.ContentType.Should().Be("application/x-directory");
     }
@@ -993,19 +1076,19 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task ListObjects_With_Delimiter_CommonPrefixes_And_Pagination()
     {
-        await _backend.CreateBucketAsync("delim-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("delim-bucket", null);
 
         // Put objects across different virtual folders to test delimiter prefix rollup and deduplication
         byte[] b = new byte[] { 1, 2, 3 };
-        using (var s1 = new MemoryStream(b)) await _backend.PutObjectAsync("delim-bucket", "photos/2026/01.jpg", s1, b.Length, "image/jpeg");
-        using (var s2 = new MemoryStream(b)) await _backend.PutObjectAsync("delim-bucket", "photos/2026/02.jpg", s2, b.Length, "image/jpeg");
-        using (var s3 = new MemoryStream(b)) await _backend.PutObjectAsync("delim-bucket", "photos/2025/12.jpg", s3, b.Length, "image/jpeg");
-        using (var s4 = new MemoryStream(b)) await _backend.PutObjectAsync("delim-bucket", "photos/root.jpg", s4, b.Length, "image/jpeg");
+        using (var s1 = new MemoryStream(b)) await _backend.PutObjectService!.PutObjectAsync("delim-bucket", "photos/2026/01.jpg", s1, b.Length, "image/jpeg");
+        using (var s2 = new MemoryStream(b)) await _backend.PutObjectService!.PutObjectAsync("delim-bucket", "photos/2026/02.jpg", s2, b.Length, "image/jpeg");
+        using (var s3 = new MemoryStream(b)) await _backend.PutObjectService!.PutObjectAsync("delim-bucket", "photos/2025/12.jpg", s3, b.Length, "image/jpeg");
+        using (var s4 = new MemoryStream(b)) await _backend.PutObjectService!.PutObjectAsync("delim-bucket", "photos/root.jpg", s4, b.Length, "image/jpeg");
 
         // 1. Delimiter test: common prefixes rollup and seenPrefixes deduplication
         var qParams = new Dictionary<string, string> { ["prefix"] = "photos/", ["delimiter"] = "/" };
         var req = new S3Request("GET", "/delim-bucket", qParams, new Dictionary<string, string[]>(), Stream.Null);
-        var result = await _backend.ListObjectsAsync("delim-bucket", req);
+        var result = await _backend.ListObjectsService!.ListObjectsAsync("delim-bucket", req);
 
         result.CommonPrefixes.Should().HaveCount(2);
         result.CommonPrefixes.Select(cp => cp.Prefix).Should().Contain(new[] { "photos/2025/", "photos/2026/" });
@@ -1019,7 +1102,7 @@ public partial class FileSystemStorageBackendTests
             ["marker"] = "photos/2025/"
         };
         var markerReq = new S3Request("GET", "/delim-bucket", markerParams, new Dictionary<string, string[]>(), Stream.Null);
-        var markerResult = await _backend.ListObjectsAsync("delim-bucket", markerReq);
+        var markerResult = await _backend.ListObjectsService!.ListObjectsAsync("delim-bucket", markerReq);
 
         markerResult.CommonPrefixes.Should().ContainSingle(cp => cp.Prefix == "photos/2026/");
         markerResult.Contents.Should().ContainSingle(c => c.Key == "photos/root.jpg");
@@ -1033,7 +1116,7 @@ public partial class FileSystemStorageBackendTests
             ["start-after"] = "photos/2025/"
         };
         var v2Req = new S3Request("GET", "/delim-bucket", v2Params, new Dictionary<string, string[]>(), Stream.Null);
-        var v2Result = await _backend.ListObjectsAsync("delim-bucket", v2Req);
+        var v2Result = await _backend.ListObjectsService!.ListObjectsAsync("delim-bucket", v2Req);
 
         v2Result.CommonPrefixes.Should().ContainSingle(cp => cp.Prefix == "photos/2026/");
         v2Result.KeyCount.Should().Be(2); // 1 common prefix + 1 content
@@ -1042,22 +1125,22 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task ListObjects_NonEmptyDirectory_With_MetaFile_And_Pagination()
     {
-        await _backend.CreateBucketAsync("nonempty-dir-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("nonempty-dir-bucket", null);
 
         // Create explicit directory object
         using var emptyDirStream = new MemoryStream(Array.Empty<byte>());
-        await _backend.PutObjectAsync("nonempty-dir-bucket", "explicit-dir/", emptyDirStream, 0, "application/x-directory");
+        await _backend.PutObjectService!.PutObjectAsync("nonempty-dir-bucket", "explicit-dir/", emptyDirStream, 0, "application/x-directory");
 
         // Put a file inside it, so explicit-dir is not empty, but explicit-dir.s3meta.xml exists
         using var fileStream = new MemoryStream(new byte[] { 42 });
-        await _backend.PutObjectAsync("nonempty-dir-bucket", "explicit-dir/item.txt", fileStream, 1, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("nonempty-dir-bucket", "explicit-dir/item.txt", fileStream, 1, "text/plain");
 
         // Put a file inside implicit-dir directly so implicit-dir is not empty and has NO .s3meta.xml
         using var implicitStream = new MemoryStream(new byte[] { 99 });
-        await _backend.PutObjectAsync("nonempty-dir-bucket", "implicit-dir/item.txt", implicitStream, 1, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("nonempty-dir-bucket", "implicit-dir/item.txt", implicitStream, 1, "text/plain");
 
         var req = new S3Request("GET", "/nonempty-dir-bucket", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
-        var listRes = await _backend.ListObjectsAsync("nonempty-dir-bucket", req);
+        var listRes = await _backend.ListObjectsService!.ListObjectsAsync("nonempty-dir-bucket", req);
 
         listRes.Contents.Should().Contain(c => c.Key == "explicit-dir/");
         listRes.Contents.Should().Contain(c => c.Key == "explicit-dir/item.txt");
@@ -1068,27 +1151,27 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task DeleteObjectAsync_DirectoryKey_CleanDelete_And_NonEmptySkip()
     {
-        await _backend.CreateBucketAsync("del-dir-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("del-dir-bucket", null);
 
         // 1. Empty directory deleted cleanly
         using var dirStream = new MemoryStream(Array.Empty<byte>());
-        await _backend.PutObjectAsync("del-dir-bucket", "clean-folder/", dirStream, 0, "application/x-directory");
+        await _backend.PutObjectService!.PutObjectAsync("del-dir-bucket", "clean-folder/", dirStream, 0, "application/x-directory");
 
         string folderPath = Path.Combine(_tempDir, "del-dir-bucket", "clean-folder");
         Directory.Exists(folderPath).Should().BeTrue();
 
-        await _backend.DeleteObjectAsync("del-dir-bucket", "clean-folder/");
+        await _backend.DeleteObjectService!.DeleteObjectAsync("del-dir-bucket", "clean-folder/");
         Directory.Exists(folderPath).Should().BeFalse();
 
         // 2. Non-empty directory: DeleteObjectAsync deletes directory meta but does not delete directory itself
-        await _backend.PutObjectAsync("del-dir-bucket", "has-files/", dirStream, 0, "application/x-directory");
+        await _backend.PutObjectService!.PutObjectAsync("del-dir-bucket", "has-files/", dirStream, 0, "application/x-directory");
         using var itemStream = new MemoryStream(new byte[] { 1 });
-        await _backend.PutObjectAsync("del-dir-bucket", "has-files/doc.txt", itemStream, 1, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("del-dir-bucket", "has-files/doc.txt", itemStream, 1, "text/plain");
 
         string hasFilesPath = Path.Combine(_tempDir, "del-dir-bucket", "has-files");
         Directory.Exists(hasFilesPath).Should().BeTrue();
 
-        await _backend.DeleteObjectAsync("del-dir-bucket", "has-files/");
+        await _backend.DeleteObjectService!.DeleteObjectAsync("del-dir-bucket", "has-files/");
         Directory.Exists(hasFilesPath).Should().BeTrue();
         File.Exists(Path.Combine(hasFilesPath, "doc.txt")).Should().BeTrue();
         File.Exists(Path.Combine(_tempDir, "del-dir-bucket", "has-files.s3meta.xml")).Should().BeFalse();
@@ -1097,32 +1180,26 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task Metadata_NullMeta_And_Fallback_Handling()
     {
-        await _backend.CreateBucketAsync("null-meta-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("null-meta-bucket", null);
 
         // 1. Create an object and remove its .s3meta.xml to test meta == null branches in getters and deleters
         byte[] data = new byte[] { 10, 20, 30 };
         using var s = new MemoryStream(data);
-        await _backend.PutObjectAsync("null-meta-bucket", "plain.bin", s, data.Length, "application/octet-stream");
+        await _backend.PutObjectService!.PutObjectAsync("null-meta-bucket", "plain.bin", s, data.Length, "application/octet-stream");
 
         string metaPath = Path.Combine(_tempDir, "null-meta-bucket", "plain.bin.s3meta.xml");
         File.Delete(metaPath);
         File.Exists(metaPath).Should().BeFalse();
 
-        var tags = await _backend.GetObjectTagsAsync("null-meta-bucket", "plain.bin");
+        var tags = await _backend.GetObjectTagsService!.GetObjectTagsAsync("null-meta-bucket", "plain.bin");
         tags.Should().NotBeNull();
 
-        var lh = await _backend.GetLegalHoldAsync("null-meta-bucket", "plain.bin");
-        lh.Status.Should().Be("OFF");
-
-        var ret = await _backend.GetRetentionAsync("null-meta-bucket", "plain.bin");
-        ret.Mode.Should().Be(RetentionModeEnum.None);
-
-        var acl = await _backend.GetObjectAclAsync("null-meta-bucket", "plain.bin");
+        var acl = await _backend.GetObjectAclService!.GetObjectAclAsync("null-meta-bucket", "plain.bin");
         acl.Owner.ID.Should().Be("filesystem-owner-id");
 
         // Delete tags and ACL when meta == null does not throw
-        await _backend.DeleteObjectTagsAsync("null-meta-bucket", "plain.bin");
-        await _backend.DeleteObjectAclAsync("null-meta-bucket", "plain.bin");
+        await _backend.DeleteObjectTagsService!.DeleteObjectTagsAsync("null-meta-bucket", "plain.bin");
+        await _backend.DeleteObjectAclService!.DeleteObjectAclAsync("null-meta-bucket", "plain.bin");
 
         // 2. Empty / xsi:nil .s3bucket.xml deserialization fallback
         string bPath = Path.Combine(_tempDir, "null-meta-bucket");
@@ -1136,19 +1213,19 @@ public partial class FileSystemStorageBackendTests
         // 3. Directory without meta file in GetObjectMetadataAsync
         string bareDir = Path.Combine(bPath, "bare-dir");
         Directory.CreateDirectory(bareDir);
-        var dirMeta = await _backend.GetObjectMetadataAsync("null-meta-bucket", "bare-dir/");
+        var dirMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("null-meta-bucket", "bare-dir/");
         dirMeta.Should().NotBeNull();
         dirMeta!.ContentType.Should().Be("application/x-directory");
         dirMeta.ETag.Should().Be("\"d41d8cd98f00b204e9800998ecf8427e\"");
 
         // Directory with meta but null UserMetadata
-        var customMeta = new FileSystemStorageBackend.FileMetadata
+        var customMeta = new FileMetadata
         {
             ContentType = "application/x-directory",
             UserMetadata = null!
         };
         _backend.WriteMeta(bareDir, customMeta);
-        var dirMetaWithNullUserMeta = await _backend.GetObjectMetadataAsync("null-meta-bucket", "bare-dir/");
+        var dirMetaWithNullUserMeta = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("null-meta-bucket", "bare-dir/");
         dirMetaWithNullUserMeta.Should().NotBeNull();
         dirMetaWithNullUserMeta!.Metadata.Should().BeEmpty();
     }
@@ -1156,41 +1233,59 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task Multipart_Complete_NoSuchUpload_And_UploadPartCopy_NullRangeEnd()
     {
-        await _backend.CreateBucketAsync("mp-edge-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("mp-edge-bucket", null);
 
         // 1. CompleteMultipartUpload on non-existent staging dir throws NoSuchUpload
-        var actMissing = async () => await _backend.CompleteMultipartUploadAsync("mp-edge-bucket", "file.bin", "ghost-upload-999", new CompleteMultipartUpload());
+        var actMissing = async () => await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mp-edge-bucket", "file.bin", "ghost-upload-999", new CompleteMultipartUpload());
         (await actMissing.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         // 2. UploadPartCopyAsync with rangeStart set and rangeEnd = null
         byte[] srcData = Encoding.UTF8.GetBytes("0123456789ABCDEF");
         using var srcStream = new MemoryStream(srcData);
-        await _backend.PutObjectAsync("mp-edge-bucket", "source.bin", srcStream, srcData.Length, "application/octet-stream");
+        await _backend.PutObjectService!.PutObjectAsync("mp-edge-bucket", "source.bin", srcStream, srcData.Length, "application/octet-stream");
 
-        var upload = await _backend.CreateMultipartUploadAsync("mp-edge-bucket", "dest.bin");
-        var copyRes = await _backend.UploadPartCopyAsync("mp-edge-bucket", "source.bin", "mp-edge-bucket", "dest.bin", upload.UploadId, 1, rangeStart: 10, rangeEnd: null);
+        var upload = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mp-edge-bucket", "dest.bin");
+        var copyRes = await _backend.UploadPartCopyService!.UploadPartCopyAsync("mp-edge-bucket", "source.bin", "mp-edge-bucket", "dest.bin", upload.UploadId, 1, rangeStart: 10, rangeEnd: null);
         copyRes.ETag.Should().NotBeNullOrEmpty();
 
-        var parts = await _backend.ListPartsAsync("mp-edge-bucket", "dest.bin", upload.UploadId);
+        var parts = await _backend.ListPartsService!.ListPartsAsync("mp-edge-bucket", "dest.bin", upload.UploadId);
         parts.Parts.Should().ContainSingle(p => p.PartNumber == 1 && p.Size == 6); // 16 - 10 = 6 bytes
     }
 
     [TestMethod]
     public async Task DeleteBucketAsync_BucketNotEmpty_ThrowsBucketNotEmpty()
     {
-        await _backend.CreateBucketAsync("notempty-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("notempty-bucket", null);
         using var s = new MemoryStream(new byte[] { 1 });
-        await _backend.PutObjectAsync("notempty-bucket", "file.txt", s, 1, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("notempty-bucket", "file.txt", s, 1, "text/plain");
 
-        (await new Func<Task>(() => _backend.DeleteBucketAsync("notempty-bucket")).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.DeleteBucketService!.DeleteBucketAsync("notempty-bucket")).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.BucketNotEmpty);
+    }
+
+    [TestMethod]
+    public async Task DeleteBucket_RejectsPersistedInProgressMultipartUploads()
+    {
+        const string bucket = "multipart-delete-bucket";
+        const string key = "pending-object";
+        await _backend.CreateBucketService!.CreateBucketAsync(bucket, null);
+        var upload = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync(bucket, key);
+
+        var restartedBackend = new FileSystemStorageBackend(_tempDir, _uploadsDir);
+        (await new Func<Task>(() => restartedBackend.DeleteBucketService!.DeleteBucketAsync(bucket)).Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.BucketNotEmpty);
+        (await restartedBackend.BucketExistsService!.BucketExistsAsync(bucket)).Should().BeTrue();
+
+        await restartedBackend.AbortMultipartUploadService!.AbortMultipartUploadAsync(bucket, key, upload.UploadId);
+        await restartedBackend.DeleteBucketService!.DeleteBucketAsync(bucket);
+        (await restartedBackend.BucketExistsService!.BucketExistsAsync(bucket)).Should().BeFalse();
     }
 
     [TestMethod]
     public async Task ReadBucketMeta_Valid_Corrupt_And_Missing()
     {
-        await _backend.CreateBucketAsync("meta-test-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("meta-test-bucket", null);
         string bPath = Path.Combine(_tempDir, "meta-test-bucket");
         string metaPath = Path.Combine(bPath, ".s3bucket.xml");
 
@@ -1201,7 +1296,7 @@ public partial class FileSystemStorageBackendTests
         metaMissing.Versioning.Should().BeNull();
 
         // 2. Valid meta file
-        var metaToWrite = new FileSystemStorageBackend.BucketMetadata
+        var metaToWrite = new BucketMetadata
         {
             Versioning = new VersioningConfiguration { Status = VersioningStatusEnum.Enabled }
         };
@@ -1213,15 +1308,15 @@ public partial class FileSystemStorageBackendTests
 
         // 3. Corrupt XML
         File.WriteAllText(metaPath, "<<<not-valid-xml>>>");
-        var metaCorrupt = _backend.ReadBucketMeta(bPath);
-        metaCorrupt.Should().NotBeNull();
-        metaCorrupt.Versioning.Should().BeNull();
+        Action readCorrupt = () => _backend.ReadBucketMeta(bPath);
+        readCorrupt.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.InternalError);
     }
 
     [TestMethod]
     public async Task IsIncludedDirectory_And_ListObjectsAsync_DirectoryBranches()
     {
-        await _backend.CreateBucketAsync("list-dirs-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("list-dirs-bucket", null);
         string bPath = Path.Combine(_tempDir, "list-dirs-bucket");
 
         // 1. Directory starting with "."
@@ -1238,7 +1333,7 @@ public partial class FileSystemStorageBackendTests
         string metaDir = Path.Combine(bPath, "meta-dir");
         Directory.CreateDirectory(metaDir);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("sample"));
-        await _backend.PutObjectAsync("list-dirs-bucket", "meta-dir/child.txt", stream, 6, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("list-dirs-bucket", "meta-dir/child.txt", stream, 6, "text/plain");
         File.WriteAllText(metaDir + ".s3meta.xml", "<FileMetadata><ContentType>application/x-directory</ContentType></FileMetadata>");
         _backend.IsIncludedDirectory(metaDir).Should().BeTrue();
 
@@ -1246,12 +1341,12 @@ public partial class FileSystemStorageBackendTests
         string plainDir = Path.Combine(bPath, "plain-dir");
         Directory.CreateDirectory(plainDir);
         using var stream2 = new MemoryStream(Encoding.UTF8.GetBytes("sample2"));
-        await _backend.PutObjectAsync("list-dirs-bucket", "plain-dir/child.txt", stream2, 7, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("list-dirs-bucket", "plain-dir/child.txt", stream2, 7, "text/plain");
         _backend.IsIncludedDirectory(plainDir).Should().BeFalse();
 
         // Run ListObjectsAsync to verify integration
         var req = new S3Request("GET", "/list-dirs-bucket", new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
-        var result = await _backend.ListObjectsAsync("list-dirs-bucket", req);
+        var result = await _backend.ListObjectsService!.ListObjectsAsync("list-dirs-bucket", req);
         result.Contents.Should().Contain(c => c.Key == "empty-dir/");
         result.Contents.Should().Contain(c => c.Key == "meta-dir/");
         result.Contents.Should().NotContain(c => c.Key == ".hidden/");
@@ -1261,33 +1356,32 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task PutObjectAsync_And_UploadPartAsync_WhenStreamShorterThanContentLength_BreaksLoop()
     {
-        await _backend.CreateBucketAsync("short-stream-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("short-stream-bucket", null);
 
         // PutObjectAsync with contentLength (100) > actual stream bytes (10)
         byte[] putData = Encoding.UTF8.GetBytes("0123456789");
         using var putStream = new MemoryStream(putData);
-        string putEtag = await _backend.PutObjectAsync("short-stream-bucket", "short-put.bin", putStream, 100, "application/octet-stream");
-        putEtag.Should().NotBeNullOrEmpty();
-
-        var getObj = await _backend.GetObjectAsync("short-stream-bucket", "short-put.bin");
-        using var ms = new MemoryStream();
-        await getObj.Stream.CopyToAsync(ms);
-        ms.ToArray().Should().BeEquivalentTo(putData);
+        var putAct = async () => await _backend.PutObjectService!.PutObjectAsync(
+            "short-stream-bucket", "short-put.bin", putStream, 100, "application/octet-stream");
+        (await putAct.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.IncompleteBody);
 
         // UploadPartAsync with contentLength (100) > actual stream bytes (10)
-        var mpu = await _backend.CreateMultipartUploadAsync("short-stream-bucket", "short-mpu.bin");
+        var mpu = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("short-stream-bucket", "short-mpu.bin");
         byte[] partData = Encoding.UTF8.GetBytes("9876543210");
         using var partStream = new MemoryStream(partData);
-        string partEtag = await _backend.UploadPartAsync("short-stream-bucket", "short-mpu.bin", mpu.UploadId, 1, partStream, 100);
-        partEtag.Should().NotBeNullOrEmpty();
+        var partAct = async () => await _backend.UploadPartService!.UploadPartAsync(
+            "short-stream-bucket", "short-mpu.bin", mpu.UploadId, 1, partStream, 100);
+        (await partAct.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.IncompleteBody);
 
-        await _backend.AbortMultipartUploadAsync("short-stream-bucket", "short-mpu.bin", mpu.UploadId);
+        await _backend.AbortMultipartUploadService!.AbortMultipartUploadAsync("short-stream-bucket", "short-mpu.bin", mpu.UploadId);
     }
 
     [TestMethod]
     public async Task DeleteObjectAsync_DirectoryKey_CustomDeleter_Success_And_Exception()
     {
-        await _backend.CreateBucketAsync("del-dirkey-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("del-dirkey-bucket", null);
 
         // 1. Custom DirectoryDeleter called and succeeds
         string calledDir = null!;
@@ -1300,8 +1394,8 @@ public partial class FileSystemStorageBackendTests
         try
         {
             using var s1 = new MemoryStream(Array.Empty<byte>());
-            await _backend.PutObjectAsync("del-dirkey-bucket", "custom-del/", s1, 0, "application/x-directory");
-            await _backend.DeleteObjectAsync("del-dirkey-bucket", "custom-del/");
+            await _backend.PutObjectService!.PutObjectAsync("del-dirkey-bucket", "custom-del/", s1, 0, "application/x-directory");
+            await _backend.DeleteObjectService!.DeleteObjectAsync("del-dirkey-bucket", "custom-del/");
 
             calledDir.Should().NotBeNull();
             calledDir.Should().EndWith("custom-del");
@@ -1312,15 +1406,15 @@ public partial class FileSystemStorageBackendTests
             _backend.DirectoryDeleter = null;
         }
 
-        // 2. Custom DirectoryDeleter throws -> handled gracefully
+        // 2. Custom DirectoryDeleter failure is propagated.
         _backend.DirectoryDeleter = dir => throw new IOException("Access denied");
         try
         {
             using var s2 = new MemoryStream(Array.Empty<byte>());
-            await _backend.PutObjectAsync("del-dirkey-bucket", "err-del/", s2, 0, "application/x-directory");
+            await _backend.PutObjectService!.PutObjectAsync("del-dirkey-bucket", "err-del/", s2, 0, "application/x-directory");
 
-            var act = async () => await _backend.DeleteObjectAsync("del-dirkey-bucket", "err-del/");
-            await act.Should().NotThrowAsync();
+            var act = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("del-dirkey-bucket", "err-del/");
+            await act.Should().ThrowAsync<IOException>();
         }
         finally
         {
@@ -1331,13 +1425,14 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task CompleteMultipartUploadAsync_And_AbortMultipartUploadAsync_RecursiveDeleter_Branches()
     {
-        await _backend.CreateBucketAsync("mpu-del-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("mpu-del-bucket", null);
 
         // --- CompleteMultipartUploadAsync with custom RecursiveDirectoryDeleter that succeeds ---
-        var mpu1 = await _backend.CreateMultipartUploadAsync("mpu-del-bucket", "file1.bin");
+        var mpu1 = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mpu-del-bucket", "file1.bin");
+        string etag1;
         using (var p1 = new MemoryStream(Encoding.UTF8.GetBytes("part1")))
         {
-            await _backend.UploadPartAsync("mpu-del-bucket", "file1.bin", mpu1.UploadId, 1, p1, 5);
+            etag1 = await _backend.UploadPartService!.UploadPartAsync("mpu-del-bucket", "file1.bin", mpu1.UploadId, 1, p1, 5);
         }
 
         string? deletedStagingDir1 = null;
@@ -1351,9 +1446,9 @@ public partial class FileSystemStorageBackendTests
         {
             var parts1 = new CompleteMultipartUpload
             {
-                Parts = new List<Part> { new Part { PartNumber = 1, ETag = "dummy" } }
+                Parts = new List<Part> { new Part { PartNumber = 1, ETag = etag1 } }
             };
-            var res1 = await _backend.CompleteMultipartUploadAsync("mpu-del-bucket", "file1.bin", mpu1.UploadId, parts1);
+            var res1 = await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mpu-del-bucket", "file1.bin", mpu1.UploadId, parts1);
             res1.Should().NotBeNull();
             deletedStagingDir1.Should().NotBeNull();
         }
@@ -1363,10 +1458,11 @@ public partial class FileSystemStorageBackendTests
         }
 
         // --- CompleteMultipartUploadAsync when RecursiveDirectoryDeleter throws ---
-        var mpu2 = await _backend.CreateMultipartUploadAsync("mpu-del-bucket", "file2.bin");
+        var mpu2 = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mpu-del-bucket", "file2.bin");
+        string etag2;
         using (var p2 = new MemoryStream(Encoding.UTF8.GetBytes("part2")))
         {
-            await _backend.UploadPartAsync("mpu-del-bucket", "file2.bin", mpu2.UploadId, 1, p2, 5);
+            etag2 = await _backend.UploadPartService!.UploadPartAsync("mpu-del-bucket", "file2.bin", mpu2.UploadId, 1, p2, 5);
         }
 
         _backend.RecursiveDirectoryDeleter = (dir, recursive) => throw new IOException("Cannot delete staging dir");
@@ -1374,10 +1470,10 @@ public partial class FileSystemStorageBackendTests
         {
             var parts2 = new CompleteMultipartUpload
             {
-                Parts = new List<Part> { new Part { PartNumber = 1, ETag = "dummy" } }
+                Parts = new List<Part> { new Part { PartNumber = 1, ETag = etag2 } }
             };
-            var res2 = await _backend.CompleteMultipartUploadAsync("mpu-del-bucket", "file2.bin", mpu2.UploadId, parts2);
-            res2.Should().NotBeNull();
+            Func<Task> complete = () => _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mpu-del-bucket", "file2.bin", mpu2.UploadId, parts2);
+            await complete.Should().ThrowAsync<IOException>();
         }
         finally
         {
@@ -1385,7 +1481,7 @@ public partial class FileSystemStorageBackendTests
         }
 
         // --- AbortMultipartUploadAsync with custom RecursiveDirectoryDeleter that succeeds ---
-        var mpu3 = await _backend.CreateMultipartUploadAsync("mpu-del-bucket", "file3.bin");
+        var mpu3 = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mpu-del-bucket", "file3.bin");
         string? deletedStagingDir3 = null;
         _backend.RecursiveDirectoryDeleter = (dir, recursive) =>
         {
@@ -1395,7 +1491,7 @@ public partial class FileSystemStorageBackendTests
 
         try
         {
-            await _backend.AbortMultipartUploadAsync("mpu-del-bucket", "file3.bin", mpu3.UploadId);
+            await _backend.AbortMultipartUploadService!.AbortMultipartUploadAsync("mpu-del-bucket", "file3.bin", mpu3.UploadId);
             deletedStagingDir3.Should().NotBeNull();
         }
         finally
@@ -1404,12 +1500,12 @@ public partial class FileSystemStorageBackendTests
         }
 
         // --- AbortMultipartUploadAsync when RecursiveDirectoryDeleter throws ---
-        var mpu4 = await _backend.CreateMultipartUploadAsync("mpu-del-bucket", "file4.bin");
+        var mpu4 = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mpu-del-bucket", "file4.bin");
         _backend.RecursiveDirectoryDeleter = (dir, recursive) => throw new IOException("Cannot delete staging dir");
         try
         {
-            var actAbort = async () => await _backend.AbortMultipartUploadAsync("mpu-del-bucket", "file4.bin", mpu4.UploadId);
-            await actAbort.Should().NotThrowAsync();
+            var actAbort = async () => await _backend.AbortMultipartUploadService!.AbortMultipartUploadAsync("mpu-del-bucket", "file4.bin", mpu4.UploadId);
+            await actAbort.Should().ThrowAsync<IOException>();
         }
         finally
         {
@@ -1420,7 +1516,7 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task GetStagingDirectory_And_ValidateUploadId_Tests()
     {
-        await _backend.CreateBucketAsync("staging-test-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("staging-test-bucket", null);
 
         // 1. Direct ValidateUploadId checks
         Action actNull = () => FileSystemStorageBackend.ValidateUploadId(null!);
@@ -1458,40 +1554,40 @@ public partial class FileSystemStorageBackendTests
         actDotSpace.Should().Throw<S3Exception>().Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         string validStagingDir = _backend.GetStagingDirectory("valid-upload-id");
-        validStagingDir.Should().StartWith(Path.Combine(_tempDir, ".uploads"));
+        validStagingDir.Should().StartWith(_uploadsDir);
 
         // 3. Public API checks using dot uploadId (reaches GetStagingDirectory line 205)
         using var dummyStream = new MemoryStream(new byte[] { 1, 2, 3 });
-        (await new Func<Task>(() => _backend.UploadPartAsync("staging-test-bucket", "k", ".", 1, dummyStream, 3)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.UploadPartService!.UploadPartAsync("staging-test-bucket", "k", ".", 1, dummyStream, 3)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
-        (await new Func<Task>(() => _backend.ListPartsAsync("staging-test-bucket", "k", ".")).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.ListPartsService!.ListPartsAsync("staging-test-bucket", "k", ".")).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
-        (await new Func<Task>(() => _backend.CompleteMultipartUploadAsync("staging-test-bucket", "k", ".", new CompleteMultipartUpload())).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("staging-test-bucket", "k", ".", new CompleteMultipartUpload())).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
-        (await new Func<Task>(() => _backend.AbortMultipartUploadAsync("staging-test-bucket", "k", ".")).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.AbortMultipartUploadService!.AbortMultipartUploadAsync("staging-test-bucket", "k", ".")).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         using var srcStream = new MemoryStream(new byte[] { 1, 2, 3 });
-        await _backend.PutObjectAsync("staging-test-bucket", "src", srcStream, 3, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("staging-test-bucket", "src", srcStream, 3, "text/plain");
 
-        (await new Func<Task>(() => _backend.UploadPartCopyAsync("staging-test-bucket", "src", "staging-test-bucket", "k", ".", 1)).Should().ThrowAsync<S3Exception>())
+        (await new Func<Task>(() => _backend.UploadPartCopyService!.UploadPartCopyAsync("staging-test-bucket", "src", "staging-test-bucket", "k", ".", 1)).Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
     }
 
     [TestMethod]
     public async Task WriteStreamToFileWithEtagAsync_Cleanup_And_ExceptionHandling()
     {
-        await _backend.CreateBucketAsync("stream-fail-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("stream-fail-bucket", null);
 
         // 1. PutObjectAsync with bounded contentLength when stream throws during read
         // Verifies the catch block deletes the partially written file and rethrows the original exception.
         string targetPath1 = Path.Combine(_tempDir, "stream-fail-bucket", "partial1.bin");
         using (var failingStream1 = new ThrowingStream(128, 1024))
         {
-            var act = async () => await _backend.PutObjectAsync("stream-fail-bucket", "partial1.bin", failingStream1, 1024, "application/octet-stream");
+            var act = async () => await _backend.PutObjectService!.PutObjectAsync("stream-fail-bucket", "partial1.bin", failingStream1, 1024, "application/octet-stream");
             await act.Should().ThrowAsync<IOException>().WithMessage("*Simulated read failure*");
         }
         File.Exists(targetPath1).Should().BeFalse("partially written file must be cleaned up on failure");
@@ -1500,17 +1596,17 @@ public partial class FileSystemStorageBackendTests
         string targetPath2 = Path.Combine(_tempDir, "stream-fail-bucket", "partial2.bin");
         using (var failingStream2 = new ThrowingStream(64, 512))
         {
-            var act = async () => await _backend.PutObjectAsync("stream-fail-bucket", "partial2.bin", failingStream2, 0, "application/octet-stream");
+            var act = async () => await _backend.PutObjectService!.PutObjectAsync("stream-fail-bucket", "partial2.bin", failingStream2, 0, "application/octet-stream");
             await act.Should().ThrowAsync<IOException>().WithMessage("*Simulated read failure*");
         }
         File.Exists(targetPath2).Should().BeFalse("partially written file must be cleaned up on failure when copying");
 
         // 3. UploadPartAsync when stream throws
-        var mpu = await _backend.CreateMultipartUploadAsync("stream-fail-bucket", "part-fail.bin");
-        string partFile = Path.Combine(_tempDir, ".uploads", mpu.UploadId, "1.part");
+        var mpu = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("stream-fail-bucket", "part-fail.bin");
+        string partFile = Path.Combine(_uploadsDir, mpu.UploadId, "1.part");
         using (var failingStream3 = new ThrowingStream(128, 1024))
         {
-            var act = async () => await _backend.UploadPartAsync("stream-fail-bucket", "part-fail.bin", mpu.UploadId, 1, failingStream3, 1024);
+            var act = async () => await _backend.UploadPartService!.UploadPartAsync("stream-fail-bucket", "part-fail.bin", mpu.UploadId, 1, failingStream3, 1024);
             await act.Should().ThrowAsync<IOException>().WithMessage("*Simulated read failure*");
         }
         File.Exists(partFile).Should().BeFalse("partially written part file must be cleaned up on failure");
@@ -1525,10 +1621,11 @@ public partial class FileSystemStorageBackendTests
         try
         {
             using var failingStream4 = new ThrowingStream(128, 1024);
-            var act = async () => await _backend.PutObjectAsync("stream-fail-bucket", "custom-deleter.bin", failingStream4, 1024, "application/octet-stream");
+            var act = async () => await _backend.PutObjectService!.PutObjectAsync("stream-fail-bucket", "custom-deleter.bin", failingStream4, 1024, "application/octet-stream");
             await act.Should().ThrowAsync<IOException>();
             recordedDeletedFile.Should().NotBeNull();
-            recordedDeletedFile.Should().Contain("custom-deleter.bin");
+            recordedDeletedFile.Should().Contain("staging");
+            recordedDeletedFile.Should().EndWith(".object.tmp");
         }
         finally
         {
@@ -1540,7 +1637,7 @@ public partial class FileSystemStorageBackendTests
         try
         {
             using var failingStream5 = new ThrowingStream(128, 1024);
-            var act = async () => await _backend.PutObjectAsync("stream-fail-bucket", "failing-deleter.bin", failingStream5, 1024, "application/octet-stream");
+            var act = async () => await _backend.PutObjectService!.PutObjectAsync("stream-fail-bucket", "failing-deleter.bin", failingStream5, 1024, "application/octet-stream");
             await act.Should().ThrowAsync<IOException>().WithMessage("*Simulated read failure*");
         }
         finally
@@ -1559,7 +1656,7 @@ public partial class FileSystemStorageBackendTests
         byte[] content = Encoding.UTF8.GetBytes("delete-test-data");
         using (var ms = new MemoryStream(content))
         {
-            await _backend.PutObjectAsync("stream-fail-bucket", "to-delete.txt", ms, content.Length, "text/plain");
+            await _backend.PutObjectService!.PutObjectAsync("stream-fail-bucket", "to-delete.txt", ms, content.Length, "text/plain");
         }
 
         string? deletedInDeleteObject = null;
@@ -1570,7 +1667,7 @@ public partial class FileSystemStorageBackendTests
         };
         try
         {
-            await _backend.DeleteObjectAsync("stream-fail-bucket", "to-delete.txt");
+            await _backend.DeleteObjectService!.DeleteObjectAsync("stream-fail-bucket", "to-delete.txt");
             deletedInDeleteObject.Should().NotBeNull();
         }
         finally
@@ -1578,16 +1675,16 @@ public partial class FileSystemStorageBackendTests
             _backend.FileDeleter = null;
         }
 
-        // DeleteObjectAsync when FileDeleter throws -> does not throw
+        // DeleteObjectAsync propagates file deletion failures.
         using (var ms = new MemoryStream(content))
         {
-            await _backend.PutObjectAsync("stream-fail-bucket", "to-delete-fail.txt", ms, content.Length, "text/plain");
+            await _backend.PutObjectService!.PutObjectAsync("stream-fail-bucket", "to-delete-fail.txt", ms, content.Length, "text/plain");
         }
         _backend.FileDeleter = path => throw new IOException("Locked during DeleteObjectAsync");
         try
         {
-            var actDel = async () => await _backend.DeleteObjectAsync("stream-fail-bucket", "to-delete-fail.txt");
-            await actDel.Should().NotThrowAsync();
+            var actDel = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("stream-fail-bucket", "to-delete-fail.txt");
+            await actDel.Should().ThrowAsync<IOException>();
         }
         finally
         {
@@ -1597,13 +1694,21 @@ public partial class FileSystemStorageBackendTests
         _backend.ActiveWrites.IsEmpty.Should().BeTrue();
 
         // 8. CompleteMultipartUpload failure when moving temp file deletes tempDestPath
-        var failMpu = await _backend.CreateMultipartUploadAsync("stream-fail-bucket", "fail-complete.bin");
+        var failMpu = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("stream-fail-bucket", "fail-complete.bin");
         using var partData = new MemoryStream(new byte[] { 1, 2, 3 });
-        await _backend.UploadPartAsync("stream-fail-bucket", "fail-complete.bin", failMpu.UploadId, 1, partData, 3);
+        string failPartEtag = await _backend.UploadPartService!.UploadPartAsync(
+            "stream-fail-bucket", "fail-complete.bin", failMpu.UploadId, 1, partData, 3);
         // Make destPath a directory so AtomicReplaceFile throws
         string destDirPath = Path.Combine(_tempDir, "stream-fail-bucket", "fail-complete.bin");
         Directory.CreateDirectory(destDirPath);
-        var actFailComplete = async () => await _backend.CompleteMultipartUploadAsync("stream-fail-bucket", "fail-complete.bin", failMpu.UploadId, new CompleteMultipartUpload());
+        var actFailComplete = async () => await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "stream-fail-bucket",
+            "fail-complete.bin",
+            failMpu.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = new List<Part> { new() { PartNumber = 1, ETag = failPartEtag } }
+            });
         await actFailComplete.Should().ThrowAsync<Exception>();
 
         FileSystemStorageBackend.IsTransientFileLockException(new IOException()).Should().BeTrue();
@@ -1636,28 +1741,28 @@ public partial class FileSystemStorageBackendTests
         {
             Objects = new List<SharpS3.Models.Object>
             {
-                new SharpS3.Models.Object("ver-key.txt", "v123")
+                new SharpS3.Models.Object("ver-key.txt", "null")
             }
         };
-        var delMultiResult = await _backend.DeleteMultipleObjectsAsync("stream-fail-bucket", delMultiReq);
+        var delMultiResult = await _backend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("stream-fail-bucket", delMultiReq);
         delMultiResult.DeletedObjects.Should().HaveCount(1);
     }
 
     [TestMethod]
     public async Task GetObjectPath_And_GetStagingDirectory_CoverageAndValidationTests()
     {
-        await _backend.CreateBucketAsync("test-objpath-bucket", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("test-objpath-bucket", null);
 
         // 1. GetStagingDirectory valid uploadId and uploadsWithSep check
         string staging = _backend.GetStagingDirectory("valid-upload-123");
-        staging.Should().Be(Path.Combine(_tempDir, ".uploads", "valid-upload-123"));
+        staging.Should().Be(Path.Combine(_uploadsDir, "valid-upload-123"));
 
         // 2. GetObjectPath with null key
         string pathNull = _backend.GetObjectPath("test-objpath-bucket", null);
         pathNull.Should().Be(Path.Combine(_tempDir, "test-objpath-bucket"));
 
         // Public API with null key
-        var metaNull = await _backend.GetObjectMetadataAsync("test-objpath-bucket", null!);
+        var metaNull = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("test-objpath-bucket", null!);
         metaNull.Should().NotBeNull();
         metaNull!.ContentType.Should().Be("application/x-directory");
 
@@ -1665,44 +1770,33 @@ public partial class FileSystemStorageBackendTests
         string pathEmpty = _backend.GetObjectPath("test-objpath-bucket", "");
         pathEmpty.Should().Be(Path.Combine(_tempDir, "test-objpath-bucket"));
 
-        // 4. GetObjectPath with "." and ".."
-        Action actDot = () => _backend.GetObjectPath("test-objpath-bucket", ".");
-        actDot.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
-
-        Action actDotDot = () => _backend.GetObjectPath("test-objpath-bucket", "..");
-        actDotDot.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+        // 4. Dot segments are encoded rather than normalized by the filesystem.
+        _backend.GetObjectPath("test-objpath-bucket", ".").Should().EndWith("%2E");
+        _backend.GetObjectPath("test-objpath-bucket", "..").Should().EndWith("%2E%2E");
 
         // 5. Direct access to internal metadata files
-        Action actBucketMeta = () => _backend.GetObjectPath("test-objpath-bucket", ".s3bucket.xml");
-        actBucketMeta.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.AccessDenied);
-
-        Action actBucketMetaSlash = () => _backend.GetObjectPath("test-objpath-bucket", "/.s3bucket.xml");
-        actBucketMetaSlash.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.AccessDenied);
-
-        Action actBucketMetaBackslash = () => _backend.GetObjectPath("test-objpath-bucket", "\\.s3bucket.xml");
-        actBucketMetaBackslash.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.AccessDenied);
-
-        Action actObjectMeta = () => _backend.GetObjectPath("test-objpath-bucket", "item.txt.s3meta.xml");
-        actObjectMeta.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.AccessDenied);
-
-        Action actNestedMeta = () => _backend.GetObjectPath("test-objpath-bucket", "nested/folder/file.bin.s3meta.xml");
-        actNestedMeta.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.AccessDenied);
+        _backend.GetObjectPath("test-objpath-bucket", ".s3bucket.xml")
+            .Should().NotBe(Path.Combine(_tempDir, "test-objpath-bucket", ".s3bucket.xml"));
+        _backend.GetObjectPath("test-objpath-bucket", "/.s3bucket.xml")
+            .Should().NotBe(Path.Combine(_tempDir, "test-objpath-bucket", ".s3bucket.xml"));
+        _backend.GetObjectPath("test-objpath-bucket", "\\.s3bucket.xml")
+            .Should().NotBe(Path.Combine(_tempDir, "test-objpath-bucket", ".s3bucket.xml"));
+        _backend.GetObjectPath("test-objpath-bucket", "item.txt.s3meta.xml")
+            .Should().NotEndWith("item.txt.s3meta.xml");
+        _backend.GetObjectPath("test-objpath-bucket", "nested/folder/file.bin.s3meta.xml")
+            .Should().NotEndWith("file.bin.s3meta.xml");
 
         // 6. Colons in keys (NTFS Alternate Data Streams)
-        Action actColon = () => _backend.GetObjectPath("test-objpath-bucket", "stream:ads");
-        var colonEx = actColon.Should().Throw<S3Exception>().Which;
-        colonEx.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
-        colonEx.Error!.Key.Should().Be("Colons are not permitted in object keys.");
-
-        Action actColonData = () => _backend.GetObjectPath("test-objpath-bucket", "dir/file.txt:$DATA");
-        actColonData.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+        _backend.GetObjectPath("test-objpath-bucket", "stream:ads").Should().Contain("%3A");
+        _backend.GetObjectPath("test-objpath-bucket", "dir/file.txt:$DATA").Should().Contain("%3A");
 
         // 7. Normal key with and without leading slash
         string normalPath = _backend.GetObjectPath("test-objpath-bucket", "dir/file.txt");
         normalPath.Should().Be(Path.GetFullPath(Path.Combine(_tempDir, "test-objpath-bucket", "dir", "file.txt")));
 
         string leadingSlashPath = _backend.GetObjectPath("test-objpath-bucket", "/dir/file.txt");
-        leadingSlashPath.Should().Be(Path.GetFullPath(Path.Combine(_tempDir, "test-objpath-bucket", "dir", "file.txt")));
+        leadingSlashPath.Should().Be(Path.GetFullPath(Path.Combine(
+            _tempDir, "test-objpath-bucket", "~s3empty~", "dir", "file.txt")));
 
         // 8. Non-existent bucket and invalid bucket name
         Action actNoBucket = () => _backend.GetObjectPath("nonexistent-bucket-xyz", "key.txt");
@@ -1726,8 +1820,7 @@ public partial class FileSystemStorageBackendTests
         validBucketWithDot.Should().Be(Path.Combine(_tempDir, "my.sample.bucket"));
 
         // 9. Path traversal outside bucket
-        Action actTrav = () => _backend.GetObjectPath("test-objpath-bucket", "../escape.txt");
-        actTrav.Should().Throw<S3Exception>().Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
+        _backend.GetObjectPath("test-objpath-bucket", "../escape.txt").Should().Contain("%2E%2E");
 
         // 10. Key longer than 1024 UTF-8 bytes throws KeyTooLongError
         string longKey = new string('x', 1025);
@@ -1736,9 +1829,9 @@ public partial class FileSystemStorageBackendTests
 
         // 11. UploadPartCopyAsync to non-existent destination bucket throws NoSuchBucket
         using var testSrcStream = new MemoryStream(new byte[] { 1, 2, 3 });
-        await _backend.PutObjectAsync("test-objpath-bucket", "copy-source.bin", testSrcStream, 3, "text/plain");
-        var up = await _backend.CreateMultipartUploadAsync("test-objpath-bucket", "copy-dest.bin");
-        var actMissingDestBucket = async () => await _backend.UploadPartCopyAsync("test-objpath-bucket", "copy-source.bin", "nonexistent-dest-bucket", "copy-dest.bin", up.UploadId, 1);
+        await _backend.PutObjectService!.PutObjectAsync("test-objpath-bucket", "copy-source.bin", testSrcStream, 3, "text/plain");
+        var up = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("test-objpath-bucket", "copy-dest.bin");
+        var actMissingDestBucket = async () => await _backend.UploadPartCopyService!.UploadPartCopyAsync("test-objpath-bucket", "copy-source.bin", "nonexistent-dest-bucket", "copy-dest.bin", up.UploadId, 1);
         (await actMissingDestBucket.Should().ThrowAsync<S3Exception>()).Which.Error.Code.Should().Be(ErrorCode.NoSuchBucket);
     }
 
@@ -1829,20 +1922,20 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task FileSystemStorageBackend_EmptyOrRootKey_PutObject_ThrowsInvalidRequest()
     {
-        await _backend.CreateBucketAsync("root-key-bkt", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("root-key-bkt", null);
 
         using var ms1 = new MemoryStream(new byte[] { 1 });
-        Func<Task> actSlash = async () => await _backend.PutObjectAsync("root-key-bkt", "/", ms1, 1, "text/plain");
+        Func<Task> actSlash = async () => await _backend.PutObjectService!.PutObjectAsync("root-key-bkt", "/", ms1, 1, "text/plain");
         (await actSlash.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
 
         using var ms2 = new MemoryStream(new byte[] { 1 });
-        Func<Task> actEmpty = async () => await _backend.PutObjectAsync("root-key-bkt", "", ms2, 1, "text/plain");
+        Func<Task> actEmpty = async () => await _backend.PutObjectService!.PutObjectAsync("root-key-bkt", "", ms2, 1, "text/plain");
         (await actEmpty.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
 
         using var ms3 = new MemoryStream(new byte[] { 1 });
-        Func<Task> actWhitespace = async () => await _backend.PutObjectAsync("root-key-bkt", "   ", ms3, 1, "text/plain");
+        Func<Task> actWhitespace = async () => await _backend.PutObjectService!.PutObjectAsync("root-key-bkt", "   ", ms3, 1, "text/plain");
         (await actWhitespace.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
     }
@@ -1850,17 +1943,17 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task FileSystemStorageBackend_EmptyOrRootKey_DeleteObject_ThrowsNoSuchKey()
     {
-        await _backend.CreateBucketAsync("del-root-bkt", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("del-root-bkt", null);
 
-        Func<Task> actSlash = async () => await _backend.DeleteObjectAsync("del-root-bkt", "/");
+        Func<Task> actSlash = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("del-root-bkt", "/");
         (await actSlash.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        Func<Task> actEmpty = async () => await _backend.DeleteObjectAsync("del-root-bkt", "");
+        Func<Task> actEmpty = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("del-root-bkt", "");
         (await actEmpty.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.NoSuchKey);
 
-        Func<Task> actWhitespace = async () => await _backend.DeleteObjectAsync("del-root-bkt", "   ");
+        Func<Task> actWhitespace = async () => await _backend.DeleteObjectService!.DeleteObjectAsync("del-root-bkt", "   ");
         (await actWhitespace.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.NoSuchKey);
     }
@@ -1868,15 +1961,15 @@ public partial class FileSystemStorageBackendTests
     [TestMethod]
     public async Task FileSystemStorageBackend_EmptyOrRootKey_CopyObject_ThrowsInvalidRequest()
     {
-        await _backend.CreateBucketAsync("copy-root-bkt", null);
+        await _backend.CreateBucketService!.CreateBucketAsync("copy-root-bkt", null);
         using var ms = new MemoryStream(new byte[] { 1 });
-        await _backend.PutObjectAsync("copy-root-bkt", "source.txt", ms, 1, "text/plain");
+        await _backend.PutObjectService!.PutObjectAsync("copy-root-bkt", "source.txt", ms, 1, "text/plain");
 
-        Func<Task> actDestSlash = async () => await _backend.CopyObjectAsync("copy-root-bkt", "source.txt", "copy-root-bkt", "/");
+        Func<Task> actDestSlash = async () => await _backend.CopyObjectService!.CopyObjectAsync("copy-root-bkt", "source.txt", "copy-root-bkt", "/");
         (await actDestSlash.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
 
-        Func<Task> actDestEmpty = async () => await _backend.CopyObjectAsync("copy-root-bkt", "source.txt", "copy-root-bkt", "");
+        Func<Task> actDestEmpty = async () => await _backend.CopyObjectService!.CopyObjectAsync("copy-root-bkt", "source.txt", "copy-root-bkt", "");
         (await actDestEmpty.Should().ThrowAsync<S3Exception>())
             .Which.Error!.Code.Should().Be(ErrorCode.InvalidRequest);
     }
@@ -2034,5 +2127,411 @@ public partial class FileSystemStorageBackendTests
         Directory.Exists(bktPath).Should().BeTrue();
     }
 
+    [TestMethod]
+    public async Task CoverageEdges_RollbackMultipartAndMultipartRules()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("coverage-fs", null);
+
+        var init = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("coverage-fs", "multipart.txt");
+        await _backend.UploadPartService!.UploadPartAsync("coverage-fs", "multipart.txt", init.UploadId, 1,
+            new MemoryStream(new byte[] { 1, 2 }), 2);
+
+        Func<Task> mismatch = () => _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "coverage-fs", "multipart.txt", init.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = new List<Part> { new() { PartNumber = 1, ETag = "\"wrong\"" } }
+            });
+        (await mismatch.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
+
+        Func<Task> noParts = () => _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "coverage-fs", "multipart.txt", init.UploadId,
+            new CompleteMultipartUpload());
+        (await noParts.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
+
+        Func<Task> abortMissing = () => _backend.AbortMultipartUploadService!.AbortMultipartUploadAsync(
+            "coverage-fs", "wrong.txt", init.UploadId);
+        (await abortMissing.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchUpload);
+        await _backend.AbortMultipartUploadService!.AbortMultipartUploadAsync("coverage-fs", "multipart.txt", init.UploadId);
+
+        var sizeInit = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("coverage-fs", "small.txt");
+        await _backend.UploadPartService!.UploadPartAsync("coverage-fs", "small.txt", sizeInit.UploadId, 1,
+            new MemoryStream(new byte[1024]), 1024);
+        await _backend.UploadPartService!.UploadPartAsync("coverage-fs", "small.txt", sizeInit.UploadId, 2,
+            new MemoryStream(new byte[] { 1 }), 1);
+        _backend.ValidatePartETags = false;
+        Func<Task> tooSmall = () => _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "coverage-fs", "small.txt", sizeInit.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = new List<Part>
+                {
+                    new() { PartNumber = 1, ETag = null },
+                    new() { PartNumber = 2, ETag = null }
+                }
+            });
+        (await tooSmall.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.EntityTooSmall);
+
+        var list = await _backend.ListMultipartUploadsService!.ListMultipartUploadsAsync("coverage-fs");
+        list.Should().NotBeNull();
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_ObjectMetadataCopyDeleteAndList()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("coverage-object", null);
+        await _backend.PutObjectService!.PutObjectAsync("coverage-object", "folder/source.txt",
+            new MemoryStream(new byte[] { 1, 2, 3 }), 3, "text/plain",
+            new Dictionary<string, string> { ["test"] = "value" });
+
+        await _backend.CopyObjectWithMetadataService!.CopyObjectAsync("coverage-object", "folder/source.txt",
+            "coverage-object", "folder/copy.txt",
+            new Dictionary<string, string> { ["copy"] = "yes" });
+        var metadata = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("coverage-object", "folder/copy.txt");
+        metadata.Should().NotBeNull();
+        metadata!.Metadata["copy"].Should().Be("yes");
+
+        var versions = await _backend.ListObjectVersionsService!.ListObjectVersionsAsync("coverage-object");
+        versions.Versions.Count.Should().BeGreaterThanOrEqualTo(2);
+
+        var list = await _backend.ListObjectsService!.ListObjectsAsync("coverage-object",
+            new S3Request("GET", "/", new Dictionary<string, string>
+            {
+                ["delimiter"] = "/",
+                ["list-type"] = "2"
+            }, null!, Stream.Null));
+        list.CommonPrefixes.Should().Contain(p => p.Prefix == "folder/");
+
+        await _backend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("coverage-object",
+            new DeleteMultiple
+            {
+                Objects = new List<SharpS3.Models.Object>
+                {
+                    new() { Key = "folder/source.txt" },
+                    new() { Key = "folder/copy.txt" },
+                    new() { Key = "" },
+                    new() { Key = "missing.txt" }
+                }
+            });
+
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("coverage-object", "folder/source.txt")).Should().BeNull();
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("coverage-object", "folder/copy.txt")).Should().BeNull();
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_MultipartCompositeAndMissingPart()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("composite", null);
+        var init = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("composite", "object.bin");
+        await _backend.UploadPartService!.UploadPartAsync("composite", "object.bin", init.UploadId, 1,
+            new MemoryStream(new byte[] { 1, 2, 3 }), 3);
+
+        var etag = (await _backend.ListPartsService!.ListPartsAsync("composite", "object.bin", init.UploadId))
+            .Parts.Single().ETag;
+        var complete = await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "composite", "object.bin", init.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = new List<Part> { new() { PartNumber = 1, ETag = etag } }
+            });
+        complete.ETag.Should().NotBeNull();
+
+        var missingPartInit = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("composite", "missing-part.bin");
+        Func<Task> missingPart = () => _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "composite", "missing-part.bin", missingPartInit.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = new List<Part> { new() { PartNumber = 1, ETag = "\"wrong\"" } }
+            });
+        (await missingPart.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
+
+        Func<Task> missingUpload = () => _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "composite", "missing.bin", "missing-upload",
+            new CompleteMultipartUpload());
+        (await missingUpload.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchUpload);
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_PathValidationAndEncodedKeys()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("path-edges", null);
+
+        string tooLong = new string('a', 1025);
+        Func<Task> putTooLong = () => _backend.PutObjectService!.PutObjectAsync(
+            "path-edges", tooLong, new MemoryStream(new byte[] { 1 }), 1, null);
+        (await putTooLong.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.KeyTooLongError);
+
+        await _backend.PutObjectService!.PutObjectAsync("path-edges", "trailing.",
+            new MemoryStream(new byte[] { 1 }), 1, null);
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("path-edges", "trailing.")).Should().NotBeNull();
+
+        await _backend.PutObjectService!.PutObjectAsync("path-edges", "trailing ",
+            new MemoryStream(new byte[] { 2 }), 1, null);
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("path-edges", "trailing ")).Should().NotBeNull();
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_MetadataVersionHeadersAndSse()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("header-edges", null);
+        await _backend.PutObjectService!.PutObjectAsync("header-edges", "object.txt",
+            new MemoryStream(new byte[] { 1, 2 }), 2, "text/plain",
+            new Dictionary<string, string> { ["x-amz-version-id"] = "stored-version" });
+
+        var metadata = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync(
+            "header-edges", "object.txt", null);
+        metadata.Should().NotBeNull();
+        metadata!.Metadata["x-amz-version-id"].Should().Be("stored-version");
+
+        using var payload = await _backend.GetObjectService!.GetObjectAsync(
+            "header-edges", "object.txt", versionId: null);
+        payload.Headers["x-amz-version-id"].Should().Be("stored-version");
+
+        Func<Task> ssePut = () => _backend.PutObjectService!.PutObjectAsync(
+            "header-edges", "encrypted.txt", new MemoryStream(new byte[] { 1 }), 1, null,
+            serverSideEncryption: "AES256");
+        (await ssePut.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NotImplemented);
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_MultipartFallbackDigestAndCorruptInfo()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("multipart-edges", null);
+        var init = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("multipart-edges", "fallback.bin");
+        await _backend.UploadPartService!.UploadPartAsync("multipart-edges", "fallback.bin", init.UploadId, 1,
+            new MemoryStream(new byte[] { 1, 2, 3 }), 3);
+
+        string staging = Path.Combine(_uploadsDir, init.UploadId);
+        File.WriteAllText(Path.Combine(staging, "1.part.etag"), "not-a-16-byte-etag");
+        _backend.ValidatePartETags = false;
+
+        var complete = await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "multipart-edges", "fallback.bin", init.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = new List<Part> { new() { PartNumber = 1, ETag = null } }
+            });
+        complete.ETag.Should().NotBeNull();
+
+        string corruptUploadId = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+        string corruptStaging = Path.Combine(_uploadsDir, corruptUploadId);
+        Directory.CreateDirectory(corruptStaging);
+        File.WriteAllText(Path.Combine(corruptStaging, ".uploadinfo"), "broken");
+
+        Func<Task> corruptAct = () => _backend.ListPartsService!.ListPartsAsync(
+            "multipart-edges", "corrupt.bin", corruptUploadId);
+        (await corruptAct.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchUpload);
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_RollbackAndDeleteMultipleBranches()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("rollback-edges", null);
+        await _backend.PutObjectService!.PutObjectAsync("rollback-edges", "delete.txt",
+            new MemoryStream(new byte[] { 1 }), 1, null);
+
+        await _backend.DeleteObjectService!.DeleteObjectAsync("rollback-edges", "delete.txt");
+
+        await _backend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("rollback-edges",
+            new DeleteMultiple
+            {
+                Objects = new List<SharpS3.Models.Object>
+                {
+                    new() { Key = "delete.txt", VersionId = "missing" },
+                    new() { Key = "missing.txt" },
+                    new() { Key = "" }
+                }
+            });
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_MultipartNonFinalSuccessAndFallbackUploadState()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("multipart-success", null);
+        var init = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("multipart-success", "large.bin");
+
+        await _backend.UploadPartService!.UploadPartAsync("multipart-success", "large.bin", init.UploadId, 1,
+            new MemoryStream(new byte[MultipartUploadRules.MinimumNonFinalPartSize]), MultipartUploadRules.MinimumNonFinalPartSize);
+        await _backend.UploadPartService!.UploadPartAsync("multipart-success", "large.bin", init.UploadId, 2,
+            new MemoryStream(new byte[] { 1 }), 1);
+
+        var parts = await _backend.ListPartsService!.ListPartsAsync("multipart-success", "large.bin", init.UploadId);
+        parts.Parts.Count.Should().Be(2);
+
+        var complete = await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "multipart-success", "large.bin", init.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = parts.Parts.Select(p => new Part
+                {
+                    PartNumber = p.PartNumber,
+                    ETag = p.ETag
+                }).ToList()
+            });
+        complete.ETag.Should().NotBeNull();
+
+        await _backend.PutObjectService!.PutObjectAsync("multipart-success", "bare-dir/",
+            new MemoryStream(Array.Empty<byte>()), 0, null);
+        var bareDir = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("multipart-success", "bare-dir/");
+        bareDir.Should().NotBeNull();
+
+        string fallbackId = "b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6";
+        string staging = Path.Combine(_uploadsDir, fallbackId);
+        Directory.CreateDirectory(staging);
+        File.WriteAllText(Path.Combine(staging, ".uploadinfo"),
+            "multipart-success\nfallback.bin");
+
+        var fallback = await _backend.ListPartsService!.ListPartsAsync(
+            "multipart-success", "fallback.bin", fallbackId);
+        fallback.Parts.Should().BeEmpty();
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_ListObjectsTruncatedAndCommonPrefix()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("list-edges", null);
+        await _backend.PutObjectService!.PutObjectAsync("list-edges", "folder/a.txt",
+            new MemoryStream(new byte[] { 1 }), 1, null);
+        await _backend.PutObjectService!.PutObjectAsync("list-edges", "folder/b.txt",
+            new MemoryStream(new byte[] { 2 }), 1, null);
+
+        var request = new S3Request("GET", "/", new Dictionary<string, string>
+        {
+            ["delimiter"] = "/",
+            ["prefix"] = "folder/",
+            ["list-type"] = "2",
+            ["max-keys"] = "1"
+        }, null!, Stream.Null);
+        var result = await _backend.ListObjectsService!.ListObjectsAsync("list-edges", request);
+        result.Should().NotBeNull();
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_EncodedPathsEmptyDirectoriesAndRollback()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("fs-extra-path", null);
+
+        foreach (string key in new[]
+        {
+            ".hidden",
+            "..",
+            "NUL.txt",
+            "trailing.",
+            "trailing ",
+            "percent%20value",
+            "double%2525",
+            "folder/a:b.txt"
+        })
+        {
+            await _backend.PutObjectService!.PutObjectAsync("fs-extra-path", key,
+                new MemoryStream(new byte[] { 1 }), 1, "application/octet-stream");
+            (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("fs-extra-path", key)).Should().NotBeNull();
+            (await _backend.GetObjectService!.GetObjectAsync("fs-extra-path", key)).Stream.Dispose();
+        }
+
+        await _backend.PutObjectService!.PutObjectAsync("fs-extra-path", "empty-dir/",
+            new MemoryStream(Array.Empty<byte>()), 0, "application/x-directory");
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("fs-extra-path", "empty-dir/")).Should().NotBeNull();
+
+        await _backend.DeleteObjectService!.DeleteObjectAsync("fs-extra-path", "empty-dir/");
+        (await _backend.GetObjectMetadataService!.GetObjectMetadataAsync("fs-extra-path", "empty-dir/")).Should().BeNull();
+
+        await _backend.CreateBucketService!.CreateBucketAsync("rollback-extra", null);
+        await _backend.PutObjectService!.PutObjectAsync("rollback-extra", "file.txt",
+            new MemoryStream(new byte[] { 1 }), 1, null);
+        await _backend.DeleteObjectService!.DeleteObjectAsync("rollback-extra", "file.txt");
+
+        await _backend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("rollback-extra",
+            new DeleteMultiple
+            {
+                Objects = new List<SharpS3.Models.Object>
+                {
+                    new() { Key = "file.txt", VersionId = "missing" },
+                    new() { Key = "missing.txt" },
+                    new() { Key = "" }
+                }
+            });
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_MetadataHeadersRangeAndSseBranches()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("fs-header-extra", null);
+        await _backend.PutObjectService!.PutObjectAsync("fs-header-extra", "object.txt",
+            new MemoryStream(new byte[] { 1, 2, 3, 4 }), 4, "text/plain",
+            new Dictionary<string, string> { ["x-amz-version-id"] = "stored-version" });
+
+        var metadataStored = await _backend.GetObjectMetadataService!.GetObjectMetadataAsync(
+            "fs-header-extra", "object.txt");
+        metadataStored!.Metadata["x-amz-version-id"].Should().Be("stored-version");
+
+        using var ranged = await _backend.GetObjectService!.GetObjectAsync(
+            "fs-header-extra", "object.txt", rangeStart: 1, rangeEnd: 2);
+        ranged.Headers["x-amz-version-id"].Should().Be("stored-version");
+        ranged.ContentLength.Should().Be(2);
+
+        using var full = await _backend.GetObjectService!.GetObjectAsync(
+            "fs-header-extra", "object.txt");
+        full.Headers["x-amz-version-id"].Should().Be("stored-version");
+
+        Func<Task> putSse = () => _backend.PutObjectService!.PutObjectAsync(
+            "fs-header-extra", "encrypted.txt", new MemoryStream(new byte[] { 1 }), 1, null,
+            serverSideEncryption: "AES256");
+        (await putSse.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NotImplemented);
+
+        Func<Task> copySse = () => _backend.CopyObjectService!.CopyObjectAsync(
+            "fs-header-extra", "object.txt", "fs-header-extra", "copy.txt",
+            serverSideEncryptionCustomerAlgorithm: "AES256");
+        (await copySse.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NotImplemented);
+    }
+
+    [TestMethod]
+    public async Task CoverageEdges_MultipartFallbackAndListDirectories()
+    {
+        await _backend.CreateBucketService!.CreateBucketAsync("fs-mp-extra", null);
+        var init = await _backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("fs-mp-extra", "object.bin");
+        await _backend.UploadPartService!.UploadPartAsync("fs-mp-extra", "object.bin", init.UploadId, 1,
+            new MemoryStream(new byte[MultipartUploadRules.MinimumNonFinalPartSize]),
+            MultipartUploadRules.MinimumNonFinalPartSize);
+        await _backend.UploadPartService!.UploadPartAsync("fs-mp-extra", "object.bin", init.UploadId, 2,
+            new MemoryStream(new byte[] { 1 }), 1);
+
+        var parts = await _backend.ListPartsService!.ListPartsAsync("fs-mp-extra", "object.bin", init.UploadId);
+        var complete = await _backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "fs-mp-extra", "object.bin", init.UploadId,
+            new CompleteMultipartUpload
+            {
+                Parts = parts.Parts.Select(p => new Part
+                {
+                    PartNumber = p.PartNumber,
+                    ETag = p.ETag
+                }).ToList()
+            });
+        complete.ETag.Should().NotBeNull();
+
+        await _backend.PutObjectService!.PutObjectAsync("fs-mp-extra", "folder/dir.txt",
+            new MemoryStream(new byte[] { 1 }), 1, null);
+        var list = await _backend.ListObjectsService!.ListObjectsAsync("fs-mp-extra",
+            new S3Request("GET", "/", new Dictionary<string, string>
+            {
+                ["delimiter"] = "/",
+                ["list-type"] = "2",
+                ["max-keys"] = "1"
+            }, null!, Stream.Null));
+        list.IsTruncated.Should().BeTrue();
+    }
+
     #endregion
 }
+

@@ -77,6 +77,12 @@ public interface ISharpS3Client : IDisposable
     /// </summary>
     Task SetBucketVersioningAsync(string bucket, VersioningConfiguration configuration, CancellationToken cancellationToken = default);
 
+    /// <summary>Gets the bucket Object Lock configuration.</summary>
+    Task<ObjectLockConfiguration> GetBucketObjectLockConfigurationAsync(string bucket, CancellationToken cancellationToken = default);
+
+    /// <summary>Enables or updates bucket Object Lock configuration.</summary>
+    Task SetBucketObjectLockConfigurationAsync(string bucket, ObjectLockConfiguration configuration, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Retrieves website configuration of a bucket.
     /// </summary>
@@ -109,6 +115,17 @@ public interface ISharpS3Client : IDisposable
     /// Caller is responsible for disposing the returned S3ObjectResponse.
     /// </summary>
     Task<S3ObjectResponse> GetObjectAsync(string bucket, string key, ByteRange? range = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Downloads a specific object version or byte range of that version.
+    /// Caller is responsible for disposing the returned S3ObjectResponse.
+    /// </summary>
+    Task<S3ObjectResponse> GetObjectVersionAsync(
+        string bucket,
+        string key,
+        string versionId,
+        ByteRange? range = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Uploads an object from a stream.
@@ -151,6 +168,16 @@ public interface ISharpS3Client : IDisposable
     Task<ObjectMetadataResponse?> HeadObjectAsync(string bucket, string key, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Retrieves metadata for a specific object version without downloading its body.
+    /// Returns null if the version does not exist.
+    /// </summary>
+    Task<ObjectMetadataResponse?> HeadObjectVersionAsync(
+        string bucket,
+        string key,
+        string versionId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Checks whether an object exists.
     /// </summary>
     Task<bool> ObjectExistsAsync(string bucket, string key, CancellationToken cancellationToken = default);
@@ -159,6 +186,15 @@ public interface ISharpS3Client : IDisposable
     /// Deletes a single object.
     /// </summary>
     Task DeleteObjectAsync(string bucket, string key, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Permanently deletes a specific object version.
+    /// </summary>
+    Task DeleteObjectVersionAsync(
+        string bucket,
+        string key,
+        string versionId,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Deletes multiple objects in a single batch request.
@@ -184,6 +220,19 @@ public interface ISharpS3Client : IDisposable
         string? continuationToken = null,
         int? maxKeys = null,
         string? delimiter = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Lists object versions and delete markers in a bucket.
+    /// </summary>
+    Task<ListVersionsResult> ListObjectVersionsAsync(
+        string bucket,
+        string? prefix = null,
+        string? keyMarker = null,
+        string? versionIdMarker = null,
+        int? maxKeys = null,
+        string? delimiter = null,
+        string? encodingType = null,
         CancellationToken cancellationToken = default);
 
 #if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
@@ -213,6 +262,18 @@ public interface ISharpS3Client : IDisposable
     /// </summary>
     Task DeleteObjectTagsAsync(string bucket, string key, CancellationToken cancellationToken = default);
 
+    // --- Object ACL Operations ---
+
+    /// <summary>
+    /// Retrieves the object access control policy.
+    /// </summary>
+    Task<AccessControlPolicy> GetObjectAclAsync(string bucket, string key, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Replaces the object access control policy.
+    /// </summary>
+    Task SetObjectAclAsync(string bucket, string key, AccessControlPolicy acl, CancellationToken cancellationToken = default);
+
     // --- Object Governance Operations ---
 
     /// <summary>
@@ -220,20 +281,32 @@ public interface ISharpS3Client : IDisposable
     /// </summary>
     Task<LegalHold> GetObjectLegalHoldAsync(string bucket, string key, CancellationToken cancellationToken = default);
 
+    /// <summary>Retrieves legal hold status for an object version.</summary>
+    Task<LegalHold> GetObjectLegalHoldAsync(string bucket, string key, string versionId, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Sets legal hold status of an object.
     /// </summary>
     Task SetObjectLegalHoldAsync(string bucket, string key, LegalHold legalHold, CancellationToken cancellationToken = default);
+
+    /// <summary>Sets legal hold status for an object version.</summary>
+    Task SetObjectLegalHoldAsync(string bucket, string key, string versionId, LegalHold legalHold, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Retrieves retention configuration of an object.
     /// </summary>
     Task<Retention> GetObjectRetentionAsync(string bucket, string key, CancellationToken cancellationToken = default);
 
+    /// <summary>Retrieves retention for an object version.</summary>
+    Task<Retention> GetObjectRetentionAsync(string bucket, string key, string versionId, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Sets retention configuration of an object.
     /// </summary>
     Task SetObjectRetentionAsync(string bucket, string key, Retention retention, CancellationToken cancellationToken = default);
+
+    /// <summary>Sets retention for an object version.</summary>
+    Task SetObjectRetentionAsync(string bucket, string key, string versionId, Retention retention, CancellationToken cancellationToken = default);
 
     // --- High-Level Convenience Methods ---
 

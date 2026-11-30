@@ -51,27 +51,47 @@ public class S3Request : IS3Request
     /// <summary>
     /// Indicates if payload transfer is chunked.
     /// </summary>
-    public bool Chunked { get; set; } = false;
+    public bool Chunked { get; internal set; } = false;
 
     /// <summary>
     /// AWS region extracted from auth header.
     /// </summary>
-    public string? Region { get; set; }
+    public string? Region { get; internal set; }
+
+    /// <summary>
+    /// Date portion supplied in the SigV4 credential scope.
+    /// </summary>
+    public string? CredentialScopeDate { get; internal set; }
+
+    /// <summary>
+    /// Service supplied in the SigV4 credential scope.
+    /// </summary>
+    public string? CredentialScopeService { get; internal set; }
+
+    /// <summary>
+    /// Terminal value supplied in the SigV4 credential scope.
+    /// </summary>
+    public string? CredentialScopeTerminator { get; internal set; }
+
+    /// <summary>
+    /// Signing algorithm supplied by a presigned request.
+    /// </summary>
+    public string? SigningAlgorithm { get; internal set; }
 
     /// <summary>
     /// Request hostname.
     /// </summary>
-    public string? Hostname { get; set; }
+    public string? Hostname { get; internal set; }
 
     /// <summary>
     /// Host header value.
     /// </summary>
-    public string? Host { get; set; }
+    public string? Host { get; internal set; }
 
     /// <summary>
     /// Base domain for virtual hosted style.
     /// </summary>
-    public string? BaseDomain { get; set; }
+    public string? BaseDomain { get; internal set; }
 
     /// <summary>
     /// Target bucket name.
@@ -171,32 +191,32 @@ public class S3Request : IS3Request
     /// <summary>
     /// Authorization header value.
     /// </summary>
-    public string? Authorization { get; set; }
+    public string? Authorization { get; internal set; }
 
     /// <summary>
     /// Extracted AWS Access Key ID.
     /// </summary>
-    public string? AccessKey { get; set; }
+    public string? AccessKey { get; internal set; }
 
     /// <summary>
     /// Extracted signature.
     /// </summary>
-    public string? Signature { get; set; }
+    public string? Signature { get; internal set; }
 
     /// <summary>
     /// Extracted expiration for signed URLs.
     /// </summary>
-    public string? Expires { get; set; }
+    public string? Expires { get; internal set; }
 
     /// <summary>
     /// Signature version.
     /// </summary>
-    public S3SignatureVersion SignatureVersion { get; set; } = S3SignatureVersion.Unknown;
+    public S3SignatureVersion SignatureVersion { get; internal set; } = S3SignatureVersion.Unknown;
 
     /// <summary>
     /// List of signed header names.
     /// </summary>
-    public List<string> SignedHeaders { get; set; } = new();
+    public List<string> SignedHeaders { get; internal set; } = new();
 
     /// <summary>
     /// Content type header.
@@ -206,17 +226,46 @@ public class S3Request : IS3Request
     /// <summary>
     /// Content MD5 header.
     /// </summary>
-    public string? ContentMd5 { get; set; }
+    public string? ContentMd5 { get; internal set; }
 
     /// <summary>
     /// Content SHA256 header (SigV4).
     /// </summary>
-    public string? ContentSha256 { get; set; }
+    public string? ContentSha256 { get; internal set; }
+
+    /// <summary>
+    /// Server-side encryption algorithm (x-amz-server-side-encryption).
+    /// Values: "AES256", "aws:kms"
+    /// </summary>
+    public string? ServerSideEncryption { get; set; }
+
+    /// <summary>
+    /// Server-side encryption customer algorithm (x-amz-server-side-encryption-customer-algorithm).
+    /// Value: "AES256"
+    /// </summary>
+    public string? ServerSideEncryptionCustomerAlgorithm { get; set; }
+
+    /// <summary>
+    /// Server-side encryption customer key (x-amz-server-side-encryption-customer-key).
+    /// Base64-encoded 256-bit encryption key.
+    /// </summary>
+    public string? ServerSideEncryptionCustomerKey { get; set; }
+
+    /// <summary>
+    /// Server-side encryption customer key MD5 (x-amz-server-side-encryption-customer-key-MD5).
+    /// Base64-encoded MD5 of the encryption key.
+    /// </summary>
+    public string? ServerSideEncryptionCustomerKeyMd5 { get; set; }
+
+    /// <summary>
+    /// Server-side encryption KMS key ID (x-amz-server-side-encryption-aws-kms-key-id).
+    /// </summary>
+    public string? ServerSideEncryptionAwsKmsKeyId { get; set; }
 
     /// <summary>
     /// Date header.
     /// </summary>
-    public string? Date { get; set; }
+    public string? Date { get; internal set; }
 
     /// <summary>
     /// Range start offset.
@@ -236,17 +285,17 @@ public class S3Request : IS3Request
     /// <summary>
     /// Copy source bucket.
     /// </summary>
-    public string? CopySourceBucket { get; set; }
+    public string? CopySourceBucket { get; internal set; }
 
     /// <summary>
     /// Copy source key.
     /// </summary>
-    public string? CopySourceKey { get; set; }
+    public string? CopySourceKey { get; internal set; }
 
     /// <summary>
     /// Copy source version ID.
     /// </summary>
-    public string? CopySourceVersionId { get; set; }
+    public string? CopySourceVersionId { get; internal set; }
 
     /// <summary>
     /// Copy source range start.
@@ -309,6 +358,11 @@ public class S3Request : IS3Request
     public bool IsSignatureValidated { get; internal set; }
 
     /// <summary>
+    /// Identity established by signature validation, or null when signatures are disabled or not yet validated.
+    /// </summary>
+    public SharpS3.Auth.S3Principal? Principal { get; internal set; }
+
+    /// <summary>
     /// Deferred validation error.
     /// </summary>
     public S3Exception? ValidationError { get; private set; }
@@ -321,7 +375,13 @@ public class S3Request : IS3Request
     /// <summary>
     /// Decoded content length when aws-chunked transfer encoding is used (x-amz-decoded-content-length).
     /// </summary>
-    public long? DecodedContentLength { get; set; }
+    public long? DecodedContentLength { get; internal set; }
+
+    /// <summary>
+    /// Maximum number of entries that a storage backend may enumerate for one listing.
+    /// Values less than or equal to zero disable the cap.
+    /// </summary>
+    internal long MaxListObjectsEntries { get; set; }
 
     /// <summary>
     /// Read-only dictionary of incoming query string parameters.
@@ -331,7 +391,7 @@ public class S3Request : IS3Request
     /// <summary>
     /// Unbuffered body stream.
     /// </summary>
-    public Stream BodyStream { get; private set; }
+    public Stream BodyStream { get; internal set; }
 
     #endregion
 
@@ -357,10 +417,11 @@ public class S3Request : IS3Request
     {
         HttpMethod = httpMethod?.ToUpperInvariant() ?? throw new ArgumentNullException(nameof(httpMethod));
         RawPath = path ?? "/";
-        QueryParameters = ToCaseInsensitiveDictionary(queryParameters);
+        QueryParameters = ToOrdinalDictionary(queryParameters);
         Headers = ToCaseInsensitiveDictionary(headers);
         BodyStream = bodyStream ?? Stream.Null;
         _Settings = settings ?? new SharpS3Settings();
+        MaxListObjectsEntries = _Settings.OperationLimits.MaxListObjectsEntries;
 
         Parse();
     }
@@ -460,10 +521,18 @@ public class S3Request : IS3Request
         ContentType = RetrieveHeaderValue("content-type");
         ContentMd5 = RetrieveHeaderValue("content-md5");
         Date = RetrieveHeaderValue("x-amz-date") ?? RetrieveHeaderValue("date");
-        RequestId = RetrieveHeaderValue("x-amz-request-id") ?? RequestId;
-        TraceId = RetrieveHeaderValue("x-amz-id-2") ?? TraceId;
+        // Request and trace identifiers are generated server-side; client-supplied values are never echoed
+        // into responses or logs.
 
         ContentSha256 = RetrieveHeaderValue("x-amz-content-sha256");
+
+        // Parse Server-Side Encryption headers
+        ServerSideEncryption = RetrieveHeaderValue("x-amz-server-side-encryption");
+        ServerSideEncryptionCustomerAlgorithm = RetrieveHeaderValue("x-amz-server-side-encryption-customer-algorithm");
+        ServerSideEncryptionCustomerKey = RetrieveHeaderValue("x-amz-server-side-encryption-customer-key");
+        ServerSideEncryptionCustomerKeyMd5 = RetrieveHeaderValue("x-amz-server-side-encryption-customer-key-md5");
+        ServerSideEncryptionAwsKmsKeyId = RetrieveHeaderValue("x-amz-server-side-encryption-aws-kms-key-id");
+
         string? contentEncoding = RetrieveHeaderValue("content-encoding");
         if ((!string.IsNullOrEmpty(ContentSha256) && ContentSha256!.IndexOf("streaming", StringComparison.OrdinalIgnoreCase) >= 0)
             || (!string.IsNullOrEmpty(contentEncoding) && contentEncoding!.IndexOf("aws-chunked", StringComparison.OrdinalIgnoreCase) >= 0))
@@ -528,19 +597,26 @@ public class S3Request : IS3Request
         string? amzDate = RetrieveFirstQueryValue("x-amz-date", "X-Amz-Date");
         string? amzSignedHeaders = RetrieveFirstQueryValue("x-amz-signedheaders", "X-Amz-SignedHeaders");
 
-        Date = Date ?? amzDate;
+        Date = string.IsNullOrEmpty(amzCred)
+            ? Date ?? amzDate
+            : amzDate ?? Date; // Presigned requests are signed over X-Amz-Date, not a transport Date header.
 
         if (SignatureVersion == S3SignatureVersion.Unknown && (!string.IsNullOrEmpty(amzAlgo) || !string.IsNullOrEmpty(amzCred)))
         {
+            SigningAlgorithm = amzAlgo;
             SignatureVersion = S3SignatureVersion.Version4;
             if (!string.IsNullOrEmpty(amzCred))
             {
                 string[] parts = amzCred!.Split('/');
-                AccessKey = parts[0].Trim();
-                if (parts.Length >= 5)
+                if (parts.Length != 5 || parts.Any(string.IsNullOrWhiteSpace))
                 {
-                    Region = parts[2].Trim();
+                    throw new S3Exception(new Error(ErrorCode.AuthorizationHeaderMalformed));
                 }
+                AccessKey = parts[0].Trim();
+                CredentialScopeDate = parts[1].Trim();
+                Region = parts[2].Trim();
+                CredentialScopeService = parts[3].Trim();
+                CredentialScopeTerminator = parts[4].Trim();
             }
             if (!string.IsNullOrEmpty(amzSignedHeaders))
             {
@@ -552,10 +628,6 @@ public class S3Request : IS3Request
         Signature = Signature ?? RetrieveFirstQueryValue("signature", "Signature", "X-Amz-Signature");
         string? expires = RetrieveFirstQueryValue("expires", "Expires", "X-Amz-Expires");
         Expires = expires;
-        if (SignatureVersion == S3SignatureVersion.Unknown && !string.IsNullOrEmpty(AccessKey) && !string.IsNullOrEmpty(expires))
-        {
-            SignatureVersion = S3SignatureVersion.Version2;
-        }
 
         ContinuationToken = RetrieveQueryValue("continuation-token");
         StartAfter = RetrieveQueryValue("start-after");
@@ -566,11 +638,11 @@ public class S3Request : IS3Request
         UploadId = RetrieveFirstQueryValue("uploadid", "uploadId", "UploadId");
         VersionId = RetrieveFirstQueryValue("versionid", "versionId", "VersionId");
 
-        if (TryRetrieveQueryInt(out int maxKeys, "max-keys")) MaxKeys = maxKeys;
-        if (TryRetrieveQueryInt(out int maxParts, "max-parts", "maxParts", "MaxParts")) MaxParts = maxParts;
+        MaxKeys = RetrieveNonNegativeQueryInt(MaxKeys, "max-keys");
+        MaxParts = RetrieveNonNegativeQueryInt(MaxParts, "max-parts", "maxParts", "MaxParts");
         if (TryRetrieveQueryInt(out int partNum, "partnumber", "partNumber", "PartNumber")) PartNumber = partNum;
-        if (TryRetrieveQueryInt(out int partNumMarker, "part-number-marker", "partNumberMarker", "PartNumberMarker")) PartNumberMarker = partNumMarker;
-        if (TryRetrieveQueryInt(out int maxUploads, "max-uploads")) MaxUploads = maxUploads;
+        PartNumberMarker = RetrieveNonNegativeQueryInt(PartNumberMarker, "part-number-marker", "partNumberMarker", "PartNumberMarker");
+        MaxUploads = RetrieveNonNegativeQueryInt(MaxUploads, "max-uploads");
 
         KeyMarker = RetrieveQueryValue("key-marker");
         VersionIdMarker = RetrieveQueryValue("version-id-marker");
@@ -594,6 +666,9 @@ public class S3Request : IS3Request
 
     private void ParseHostnameAndPath()
     {
+        int queryStart = RawPath.IndexOf('?');
+        string rawPath = queryStart >= 0 ? RawPath.Substring(0, queryStart) : RawPath;
+
         string hostOnly = Host ?? "localhost";
         if (hostOnly.StartsWith("["))
         {
@@ -622,14 +697,15 @@ public class S3Request : IS3Request
             BaseDomain = matchedBaseDomain;
             string prefix = Hostname.Substring(0, Hostname.Length - matchedBaseDomain.Length).TrimEnd('.');
             Bucket = prefix;
+            BucketNameValidator.Validate(Bucket!);
 
-            string path = RawPath.TrimStart('/');
+            string path = rawPath.TrimStart('/');
             Key = string.IsNullOrEmpty(path) ? null : Uri.UnescapeDataString(path);
         }
         else
         {
             RequestStyle = S3RequestStyle.PathStyle;
-            string pathWithoutLeading = RawPath.TrimStart('/');
+            string pathWithoutLeading = rawPath.TrimStart('/');
             if (string.IsNullOrEmpty(pathWithoutLeading))
             {
                 Bucket = null;
@@ -641,11 +717,14 @@ public class S3Request : IS3Request
                 if (slash < 0)
                 {
                     Bucket = pathWithoutLeading.TrimEnd('/');
+                    if (!string.IsNullOrEmpty(Bucket))
+                        BucketNameValidator.Validate(Bucket);
                     Key = null;
                 }
                 else
                 {
                     Bucket = pathWithoutLeading.Substring(0, slash);
+                    BucketNameValidator.Validate(Bucket);
                     string rawKey = pathWithoutLeading.Substring(slash + 1);
                     Key = string.IsNullOrEmpty(rawKey) ? null : Uri.UnescapeDataString(rawKey);
                 }
@@ -678,13 +757,8 @@ public class S3Request : IS3Request
 
         if (outer[0].Equals("AWS", StringComparison.OrdinalIgnoreCase))
         {
-            SignatureVersion = S3SignatureVersion.Version2;
-            string[] inner = outer[1].Split(':');
-            if (inner.Length == 2)
-            {
-                AccessKey = inner[0].Trim();
-                Signature = inner[1].Trim();
-            }
+            // AWS Signature Version 2 is no longer supported
+            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "AWS Signature Version 2 is no longer supported. Use Signature Version 4."));
         }
         else if (outer[0].Equals("AWS4-HMAC-SHA256", StringComparison.OrdinalIgnoreCase))
         {
@@ -697,11 +771,15 @@ public class S3Request : IS3Request
                 {
                     string cred = pair.Substring("Credential=".Length).Trim();
                     string[] parts = cred.Split('/');
-                    if (parts.Length >= 5)
+                    if (parts.Length != 5 || parts.Any(string.IsNullOrWhiteSpace))
                     {
-                        AccessKey = parts[0].Trim();
-                        Region = parts[2].Trim();
+                        throw new S3Exception(new Error(ErrorCode.AuthorizationHeaderMalformed));
                     }
+                    AccessKey = parts[0].Trim();
+                    CredentialScopeDate = parts[1].Trim();
+                    Region = parts[2].Trim();
+                    CredentialScopeService = parts[3].Trim();
+                    CredentialScopeTerminator = parts[4].Trim();
                 }
                 else if (pair.StartsWith("SignedHeaders=", StringComparison.OrdinalIgnoreCase))
                 {
@@ -742,6 +820,10 @@ public class S3Request : IS3Request
                 CopySourceKey = Uri.UnescapeDataString(remainder);
             }
         }
+
+        if (string.IsNullOrEmpty(CopySourceBucket))
+            throw new S3Exception(new Error(ErrorCode.InvalidArgument, "The copy source must specify a bucket and key."));
+        BucketNameValidator.Validate(CopySourceBucket!);
     }
 
     private void ParseCopySourceRangeHeader(string header)
@@ -776,6 +858,35 @@ public class S3Request : IS3Request
             }
         }
         return dict;
+    }
+
+    private static Dictionary<string, TValue> ToOrdinalDictionary<TValue>(IReadOnlyDictionary<string, TValue>? source)
+    {
+        var dict = new Dictionary<string, TValue>(StringComparer.Ordinal);
+        if (source != null)
+        {
+            foreach (var kvp in source)
+            {
+                dict[kvp.Key] = kvp.Value;
+            }
+        }
+        return dict;
+    }
+
+    private int RetrieveNonNegativeQueryInt(int defaultValue, params string[] keys)
+    {
+        foreach (string key in keys)
+        {
+            if (!QueryParameters.TryGetValue(key, out string? raw))
+                continue;
+
+            if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out int value) || value < 0)
+                throw new S3Exception(new Error(ErrorCode.InvalidArgument));
+
+            return value;
+        }
+
+        return defaultValue;
     }
 
     #endregion

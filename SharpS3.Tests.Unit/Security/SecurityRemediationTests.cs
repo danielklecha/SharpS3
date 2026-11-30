@@ -15,19 +15,26 @@ using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Storage;
+using SharpS3.Storage.CallbackStorage;
+using SharpS3.Storage.MemoryStorage;
+using SharpS3.Storage.FileStorage;
 
 [TestClass]
 public class SecurityRemediationTests
 {
     private string _tempDir = null!;
+    private string _uploadsDir = null!;
+    private string _testDir = null!;
     private FileSystemStorageBackend _fileBackend = null!;
     private InMemoryStorageBackend _memBackend = null!;
 
     [TestInitialize]
     public void Setup()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), "SharpS3_SecRemedTests_" + Guid.NewGuid().ToString("N"));
-        _fileBackend = new FileSystemStorageBackend(_tempDir);
+        _testDir = Path.Combine(Path.GetTempPath(), "SharpS3_SecRemedTests_" + Guid.NewGuid().ToString("N"));
+        _tempDir = Path.Combine(_testDir, "storage");
+        _uploadsDir = Path.Combine(_testDir, "staging");
+        _fileBackend = new FileSystemStorageBackend(_tempDir, _uploadsDir);
         _memBackend = new InMemoryStorageBackend();
     }
 
@@ -36,9 +43,9 @@ public class SecurityRemediationTests
     {
         try
         {
-            if (Directory.Exists(_tempDir))
+            if (Directory.Exists(_testDir))
             {
-                Directory.Delete(_tempDir, recursive: true);
+                Directory.Delete(_testDir, recursive: true);
             }
         }
         catch { }
@@ -167,30 +174,210 @@ public class SecurityRemediationTests
 
     #endregion
 
+    [TestMethod]
+    public async Task Dispatcher_EnforcesObjectAclGrants()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketService!.CreateBucketAsync("acl-bucket", null);
+        await backend.PutObjectService!.PutObjectAsync(
+            "acl-bucket",
+            "private.txt",
+            new MemoryStream(Encoding.UTF8.GetBytes("private")),
+            7,
+            "text/plain");
+
+        await backend.SetObjectAclService!.SetObjectAclAsync(
+            "acl-bucket",
+            "private.txt",
+            new AccessControlPolicy(
+                new Owner("owner-id", "owner"),
+                new AccessControlList(new List<Grant>
+                {
+                    new Grant(new Grantee { ID = "allowed-key", DisplayName = "allowed" }, PermissionEnum.Read)
+                })));
+
+        var settings = new SharpS3Settings { EnableSignatures = true };
+        var dispatcher = new S3RequestDispatcher(backend, settings);
+
+        var deniedRequest = new S3Request(
+            "GET",
+            "/acl-bucket/private.txt",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null,
+            settings);
+        deniedRequest.AccessKey = "denied-key";
+        TestAuth.Authenticate(deniedRequest);
+
+        var denied = await Assert.ThrowsExactlyAsync<S3Exception>(
+            () => dispatcher.DispatchAsync(deniedRequest));
+        denied.Error!.Code.Should().Be(ErrorCode.AccessDenied);
+
+        var allowedRequest = new S3Request(
+            "GET",
+            "/acl-bucket/private.txt",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null,
+            settings);
+        allowedRequest.AccessKey = "allowed-key";
+        TestAuth.Authenticate(allowedRequest);
+
+        using var response = await dispatcher.DispatchAsync(allowedRequest);
+        response.StatusCode.Should().Be(200);
+    }
+
+    [TestMethod]
+    public async Task Dispatcher_FailClosedWhenAclIsEmpty()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketService!.CreateBucketAsync("empty-acl-bucket", null);
+        await backend.PutObjectService!.PutObjectAsync(
+            "empty-acl-bucket",
+            "private.txt",
+            new MemoryStream(Encoding.UTF8.GetBytes("private")),
+            7,
+            "text/plain");
+        await backend.SetObjectAclService!.SetObjectAclAsync(
+            "empty-acl-bucket",
+            "private.txt",
+            new AccessControlPolicy(new Owner("owner-id", "owner"), new AccessControlList()));
+
+        var settings = new SharpS3Settings { EnableSignatures = true };
+        var dispatcher = new S3RequestDispatcher(backend, settings);
+        var request = new S3Request(
+            "GET",
+            "/empty-acl-bucket/private.txt",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null,
+            settings);
+        request.AccessKey = "denied-key";
+        TestAuth.Authenticate(request);
+
+        var ex = await Assert.ThrowsExactlyAsync<S3Exception>(() => dispatcher.DispatchAsync(request));
+        ex.Error!.Code.Should().Be(ErrorCode.AccessDenied);
+    }
+
+    [TestMethod]
+    public async Task Dispatcher_NewObjectRequiresBucketWritePermission()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketService!.CreateBucketAsync("write-acl-bucket", null);
+        await backend.SetBucketAclService!.SetBucketAclAsync(
+            "write-acl-bucket",
+            new AccessControlPolicy(new Owner("owner-id", "owner"), new AccessControlList()));
+
+        var settings = new SharpS3Settings { EnableSignatures = true };
+        var dispatcher = new S3RequestDispatcher(backend, settings);
+        var request = new S3Request(
+            "PUT",
+            "/write-acl-bucket/new.txt",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            new MemoryStream(Encoding.UTF8.GetBytes("new")),
+            settings);
+        request.AccessKey = "denied-key";
+        TestAuth.Authenticate(request);
+
+        var ex = await Assert.ThrowsExactlyAsync<S3Exception>(() => dispatcher.DispatchAsync(request));
+        ex.Error!.Code.Should().Be(ErrorCode.AccessDenied);
+    }
+
+    [TestMethod]
+    public async Task Dispatcher_DeleteMultipleRequiresBucketWritePermission()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketService!.CreateBucketAsync("delete-acl-bucket", null);
+        await backend.PutObjectService!.PutObjectAsync(
+            "delete-acl-bucket",
+            "protected.txt",
+            new MemoryStream(Encoding.UTF8.GetBytes("protected")),
+            9,
+            "text/plain");
+        await backend.SetBucketAclService!.SetBucketAclAsync(
+            "delete-acl-bucket",
+            new AccessControlPolicy(
+                backend.DefaultOwner,
+                new AccessControlList(new List<Grant>
+                {
+                    new Grant(
+                        new Grantee
+                        {
+                            URI = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
+                            GranteeType = "Group"
+                        },
+                        PermissionEnum.Read)
+                })));
+        await backend.SetObjectAclService!.SetObjectAclAsync(
+            "delete-acl-bucket",
+            "protected.txt",
+            new AccessControlPolicy(new Owner("owner-id", "owner"), new AccessControlList()));
+
+        var settings = new SharpS3Settings { EnableSignatures = true };
+        var dispatcher = new S3RequestDispatcher(backend, settings);
+        byte[] body = Encoding.UTF8.GetBytes(
+            "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>protected.txt</Key></Object></Delete>");
+        var request = new S3Request(
+            "POST",
+            "/delete-acl-bucket?delete",
+            new Dictionary<string, string> { ["delete"] = "" },
+            new Dictionary<string, string[]>(),
+            new MemoryStream(body),
+            settings);
+        request.AccessKey = "denied-key";
+        TestAuth.Authenticate(request);
+
+        var ex = await Assert.ThrowsExactlyAsync<S3Exception>(() => dispatcher.DispatchAsync(request));
+        ex.Error!.Code.Should().Be(ErrorCode.AccessDenied);
+        (await backend.GetObjectMetadataService!.GetObjectMetadataAsync("delete-acl-bucket", "protected.txt")).Should().NotBeNull();
+
+        // S3 semantics: bucket WRITE permits deleting any object regardless of the object's own ACL.
+        await backend.SetBucketAclService!.SetBucketAclAsync(
+            "delete-acl-bucket",
+            new AccessControlPolicy(
+                backend.DefaultOwner,
+                new AccessControlList(new List<Grant>
+                {
+                    new Grant(new Group { URI = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers" }, PermissionEnum.Write)
+                })));
+        var allowed = new S3Request(
+            "POST",
+            "/delete-acl-bucket?delete",
+            new Dictionary<string, string> { ["delete"] = "" },
+            new Dictionary<string, string[]>(),
+            new MemoryStream(body),
+            settings);
+        allowed.AccessKey = "writer-key";
+        TestAuth.Authenticate(allowed);
+        using (await dispatcher.DispatchAsync(allowed)) { }
+        (await backend.GetObjectMetadataService!.GetObjectMetadataAsync("delete-acl-bucket", "protected.txt")).Should().BeNull();
+    }
+
     #region Multipart-Upload-Isolation-And-Validation-Tests
 
     [TestMethod]
     public async Task MultipartUpload_CrossTenant_BucketMismatch_ThrowsNoSuchUpload()
     {
-        await _fileBackend.CreateBucketAsync("tenant-a", null);
-        await _fileBackend.CreateBucketAsync("tenant-b", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("tenant-a", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("tenant-b", null);
 
-        var init = await _fileBackend.CreateMultipartUploadAsync("tenant-a", "secret.doc");
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("tenant-a", "secret.doc");
 
         using var partData = new MemoryStream(new byte[] { 1, 2, 3 });
 
         // Attempting to upload a part targeting tenant-b with tenant-a's uploadId
-        Func<Task> actPart = async () => await _fileBackend.UploadPartAsync("tenant-b", "secret.doc", init.UploadId, 1, partData, 3);
+        Func<Task> actPart = async () => await _fileBackend.UploadPartService!.UploadPartAsync("tenant-b", "secret.doc", init.UploadId, 1, partData, 3);
         (await actPart.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         // Attempting to complete upload in tenant-b
-        Func<Task> actComplete = async () => await _fileBackend.CompleteMultipartUploadAsync("tenant-b", "secret.doc", init.UploadId, new CompleteMultipartUpload());
+        Func<Task> actComplete = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("tenant-b", "secret.doc", init.UploadId, new CompleteMultipartUpload());
         (await actComplete.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         // Attempting to abort upload in tenant-b
-        Func<Task> actAbort = async () => await _fileBackend.AbortMultipartUploadAsync("tenant-b", "secret.doc", init.UploadId);
+        Func<Task> actAbort = async () => await _fileBackend.AbortMultipartUploadService!.AbortMultipartUploadAsync("tenant-b", "secret.doc", init.UploadId);
         (await actAbort.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
     }
@@ -198,13 +385,13 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task MultipartUpload_CrossTenant_InMemory_BucketMismatch_ThrowsNoSuchUpload()
     {
-        await _memBackend.CreateBucketAsync("tenant-a", null);
-        await _memBackend.CreateBucketAsync("tenant-b", null);
+        await _memBackend.CreateBucketService!.CreateBucketAsync("tenant-a", null);
+        await _memBackend.CreateBucketService!.CreateBucketAsync("tenant-b", null);
 
-        var init = await _memBackend.CreateMultipartUploadAsync("tenant-a", "doc.txt");
+        var init = await _memBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("tenant-a", "doc.txt");
 
         using var partData = new MemoryStream(new byte[] { 1, 2 });
-        Func<Task> actPart = async () => await _memBackend.UploadPartAsync("tenant-b", "doc.txt", init.UploadId, 1, partData, 2);
+        Func<Task> actPart = async () => await _memBackend.UploadPartService!.UploadPartAsync("tenant-b", "doc.txt", init.UploadId, 1, partData, 2);
         (await actPart.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
     }
@@ -212,23 +399,23 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task MultipartUpload_InvalidPartNumber_ThrowsInvalidArgument()
     {
-        await _fileBackend.CreateBucketAsync("mybucket", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("mybucket", "data.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("mybucket", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mybucket", "data.bin");
 
         using var data = new MemoryStream(new byte[] { 1 });
 
         // Part number 0
-        Func<Task> actZero = async () => await _fileBackend.UploadPartAsync("mybucket", "data.bin", init.UploadId, 0, data, 1);
+        Func<Task> actZero = async () => await _fileBackend.UploadPartService!.UploadPartAsync("mybucket", "data.bin", init.UploadId, 0, data, 1);
         (await actZero.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
 
         // Negative part number
-        Func<Task> actNeg = async () => await _fileBackend.UploadPartAsync("mybucket", "data.bin", init.UploadId, -1, data, 1);
+        Func<Task> actNeg = async () => await _fileBackend.UploadPartService!.UploadPartAsync("mybucket", "data.bin", init.UploadId, -1, data, 1);
         (await actNeg.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
 
         // Part number > 10000
-        Func<Task> actHigh = async () => await _fileBackend.UploadPartAsync("mybucket", "data.bin", init.UploadId, 10001, data, 1);
+        Func<Task> actHigh = async () => await _fileBackend.UploadPartService!.UploadPartAsync("mybucket", "data.bin", init.UploadId, 10001, data, 1);
         (await actHigh.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
     }
@@ -236,13 +423,13 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task MultipartUpload_Complete_PartValidation_OrderingAndMissingPart()
     {
-        await _fileBackend.CreateBucketAsync("mybucket", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("mybucket", "ordered.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("mybucket", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mybucket", "ordered.bin");
 
         using var p1 = new MemoryStream(new byte[] { 1, 2 });
-        string etag1 = await _fileBackend.UploadPartAsync("mybucket", "ordered.bin", init.UploadId, 1, p1, 2);
+        string etag1 = await _fileBackend.UploadPartService!.UploadPartAsync("mybucket", "ordered.bin", init.UploadId, 1, p1, 2);
         using var p2 = new MemoryStream(new byte[] { 3, 4 });
-        string etag2 = await _fileBackend.UploadPartAsync("mybucket", "ordered.bin", init.UploadId, 2, p2, 2);
+        string etag2 = await _fileBackend.UploadPartService!.UploadPartAsync("mybucket", "ordered.bin", init.UploadId, 2, p2, 2);
 
         // Non-ascending order in CompleteMultipartUpload
         var badOrder = new CompleteMultipartUpload
@@ -254,7 +441,7 @@ public class SecurityRemediationTests
             }
         };
 
-        Func<Task> actOrder = async () => await _fileBackend.CompleteMultipartUploadAsync("mybucket", "ordered.bin", init.UploadId, badOrder);
+        Func<Task> actOrder = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mybucket", "ordered.bin", init.UploadId, badOrder);
         (await actOrder.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidPartOrder);
 
@@ -268,7 +455,7 @@ public class SecurityRemediationTests
             }
         };
 
-        Func<Task> actMissing = async () => await _fileBackend.CompleteMultipartUploadAsync("mybucket", "ordered.bin", init.UploadId, missingPart);
+        Func<Task> actMissing = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mybucket", "ordered.bin", init.UploadId, missingPart);
         (await actMissing.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidPart);
     }
@@ -277,11 +464,11 @@ public class SecurityRemediationTests
     public async Task MultipartUpload_Complete_ETagMismatch_WhenValidationEnabled_ThrowsInvalidPart()
     {
         _fileBackend.ValidatePartETags = true;
-        await _fileBackend.CreateBucketAsync("mybucket", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("mybucket", "etagcheck.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("mybucket", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mybucket", "etagcheck.bin");
 
         using var p1 = new MemoryStream(new byte[] { 1, 2, 3 });
-        await _fileBackend.UploadPartAsync("mybucket", "etagcheck.bin", init.UploadId, 1, p1, 3);
+        await _fileBackend.UploadPartService!.UploadPartAsync("mybucket", "etagcheck.bin", init.UploadId, 1, p1, 3);
 
         var badEtag = new CompleteMultipartUpload
         {
@@ -291,7 +478,7 @@ public class SecurityRemediationTests
             }
         };
 
-        Func<Task> act = async () => await _fileBackend.CompleteMultipartUploadAsync("mybucket", "etagcheck.bin", init.UploadId, badEtag);
+        Func<Task> act = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mybucket", "etagcheck.bin", init.UploadId, badEtag);
         (await act.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidPart);
     }
@@ -303,33 +490,32 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task CopyObjectAsync_SelfCopy_DoesNotThrowFileLockException()
     {
-        await _fileBackend.CreateBucketAsync("copy-bucket", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("copy-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("hello self copy"));
-        await _fileBackend.PutObjectAsync("copy-bucket", "item.txt", stream, 15, "text/plain");
+        await _fileBackend.PutObjectService!.PutObjectAsync("copy-bucket", "item.txt", stream, 15, "text/plain");
 
         // Self-copy: copying an object to the exact same path
-        Func<Task> act = async () => await _fileBackend.CopyObjectAsync("copy-bucket", "item.txt", "copy-bucket", "item.txt");
+        Func<Task> act = async () => await _fileBackend.CopyObjectService!.CopyObjectAsync("copy-bucket", "item.txt", "copy-bucket", "item.txt");
         await act.Should().NotThrowAsync();
     }
 
     [TestMethod]
     public async Task DeleteMultipleObjectsAsync_ErrorRecordedInResult()
     {
-        await _fileBackend.CreateBucketAsync("del-bucket", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("del-bucket", null);
 
-        // Provide an invalid key traversal that fails DeleteObjectAsync
+        // Exceed the S3 key limit to verify per-item errors are recorded.
         var deleteMultiple = new DeleteMultiple
         {
             Objects = new List<SharpS3.Models.Object>
             {
-                new SharpS3.Models.Object("."),
-                new SharpS3.Models.Object("..")
+                new SharpS3.Models.Object(new string('a', 1025))
             }
         };
 
-        var result = await _fileBackend.DeleteMultipleObjectsAsync("del-bucket", deleteMultiple);
+        var result = await _fileBackend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("del-bucket", deleteMultiple);
         result.Errors.Should().NotBeEmpty();
-        result.Errors[0].Code.Should().Be(ErrorCode.InvalidRequest);
+        result.Errors[0].Code.Should().Be(ErrorCode.KeyTooLongError);
     }
 
     #endregion
@@ -379,10 +565,10 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task S3RequestDispatcher_IfMatch_ConditionEvaluation()
     {
-        var dispatcher = new S3RequestDispatcher(_fileBackend);
-        await _fileBackend.CreateBucketAsync("cond-bucket", null);
+        var dispatcher = new S3RequestDispatcher(_fileBackend, TestSharpS3Settings.Unsigned());
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("cond-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("test conditional"));
-        string etag = await _fileBackend.PutObjectAsync("cond-bucket", "file.txt", stream, 16, "text/plain");
+        string etag = await _fileBackend.PutObjectService!.PutObjectAsync("cond-bucket", "file.txt", stream, 16, "text/plain");
 
         // 1. If-Match with matching ETag succeeds (200 OK)
         var matchReq = new S3Request(
@@ -419,10 +605,10 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task S3RequestDispatcher_IfNoneMatch_Returns304NotModified()
     {
-        var dispatcher = new S3RequestDispatcher(_fileBackend);
-        await _fileBackend.CreateBucketAsync("cond-bucket", null);
+        var dispatcher = new S3RequestDispatcher(_fileBackend, TestSharpS3Settings.Unsigned());
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("cond-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("test conditional"));
-        string etag = await _fileBackend.PutObjectAsync("cond-bucket", "cached.txt", stream, 16, "text/plain");
+        string etag = await _fileBackend.PutObjectService!.PutObjectAsync("cond-bucket", "cached.txt", stream, 16, "text/plain");
 
         var ifNoneMatchReq = new S3Request(
             "GET",
@@ -442,10 +628,10 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task S3RequestDispatcher_IfModifiedSince_Returns304NotModified()
     {
-        var dispatcher = new S3RequestDispatcher(_fileBackend);
-        await _fileBackend.CreateBucketAsync("cond-bucket", null);
+        var dispatcher = new S3RequestDispatcher(_fileBackend, TestSharpS3Settings.Unsigned());
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("cond-bucket", null);
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("test conditional"));
-        await _fileBackend.PutObjectAsync("cond-bucket", "date.txt", stream, 16, "text/plain");
+        await _fileBackend.PutObjectService!.PutObjectAsync("cond-bucket", "date.txt", stream, 16, "text/plain");
 
         // If-Modified-Since with a future date -> 304 Not Modified
         string futureDate = DateTime.UtcNow.AddDays(1).ToString("r");
@@ -473,11 +659,12 @@ public class SecurityRemediationTests
     {
         var settings = new SharpS3Settings
         {
+            EnableSignatures = false,
             EmitCorsHeaders = true,
             AllowedCorsOrigins = new List<string> { "https://trusted.app.com" }
         };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
-        await _fileBackend.CreateBucketAsync("cors-bucket", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("cors-bucket", null);
 
         // 1. Trusted origin -> reflected in header
         var reqTrusted = new S3Request(
@@ -570,52 +757,52 @@ public class SecurityRemediationTests
         var reqInvalidDate = new S3Request("GET", "/bucket/file.txt", new Dictionary<string, string>(), headersInvalidDate, Stream.Null, settings);
         Func<Task> actInvalid = async () => await SharpS3Server.ValidateSignatureAsync(reqInvalidDate, settings, null, default);
         (await actInvalid.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+            .Which.Error.Code.Should().Be(ErrorCode.AuthorizationHeaderMalformed);
 
-        // Standard ISO8601 format that TryParse parses successfully
+        // SigV4 timestamps must use the compact format or an RFC 1123 HTTP date.
         string validIsoDate = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
         var headersIsoDate = new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
-            ["authorization"] = new[] { "AWS4-HMAC-SHA256 Credential=TESTKEY/20261121/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=0123456789abcdef" },
+            ["authorization"] = new[] { $"AWS4-HMAC-SHA256 Credential=TESTKEY/{DateTime.UtcNow:yyyyMMdd}/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=0123456789abcdef" },
             ["x-amz-date"] = new[] { validIsoDate }
         };
         var reqIsoDate = new S3Request("GET", "/bucket/file.txt", new Dictionary<string, string>(), headersIsoDate, Stream.Null, settings);
         Func<Task> actIso = async () => await SharpS3Server.ValidateSignatureAsync(reqIsoDate, settings, null, default);
         (await actIso.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+            .Which.Error.Code.Should().Be(ErrorCode.AuthorizationHeaderMalformed);
     }
 
     [TestMethod]
     public async Task FileSystemStorageBackend_RecoverUploadStateFromUploadInfo()
     {
-        await _fileBackend.CreateBucketAsync("recover-bucket", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("recover-bucket", "recover.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("recover-bucket", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("recover-bucket", "recover.bin");
 
         // Create a new FileSystemStorageBackend pointing to the same directory (simulating restart where _ActiveUploads is empty)
-        var restartedBackend = new FileSystemStorageBackend(_tempDir);
+        var restartedBackend = new FileSystemStorageBackend(_tempDir, _uploadsDir);
 
         using var dataStream = new MemoryStream(new byte[] { 1, 2, 3 });
-        string partEtag = await restartedBackend.UploadPartAsync("recover-bucket", "recover.bin", init.UploadId, 1, dataStream, 3);
+        string partEtag = await restartedBackend.UploadPartService!.UploadPartAsync("recover-bucket", "recover.bin", init.UploadId, 1, dataStream, 3);
         partEtag.Should().NotBeNullOrEmpty();
 
-        var partsList = await restartedBackend.ListPartsAsync("recover-bucket", "recover.bin", init.UploadId);
+        var partsList = await restartedBackend.ListPartsService!.ListPartsAsync("recover-bucket", "recover.bin", init.UploadId);
         partsList.Parts.Should().HaveCount(1);
     }
 
     [TestMethod]
     public async Task FileSystemStorageBackend_ListParts_BucketKeyMismatch_ThrowsNoSuchUpload()
     {
-        await _fileBackend.CreateBucketAsync("bkt-orig", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("bkt-orig", "orig.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("bkt-orig", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("bkt-orig", "orig.bin");
 
         // Mismatched bucket
-        Func<Task> actBucket = async () => await _fileBackend.ListPartsAsync("bkt-other", "orig.bin", init.UploadId);
+        Func<Task> actBucket = async () => await _fileBackend.ListPartsService!.ListPartsAsync("bkt-other", "orig.bin", init.UploadId);
         (await actBucket.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         // Mismatched key
-        Func<Task> actKey = async () => await _fileBackend.ListPartsAsync("bkt-orig", "other.bin", init.UploadId);
+        Func<Task> actKey = async () => await _fileBackend.ListPartsService!.ListPartsAsync("bkt-orig", "other.bin", init.UploadId);
         (await actKey.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.NoSuchUpload);
     }
@@ -624,11 +811,11 @@ public class SecurityRemediationTests
     public async Task FileSystemStorageBackend_CompleteMultipartUpload_ValidatePartETags_ValidMatch()
     {
         _fileBackend.ValidatePartETags = true;
-        await _fileBackend.CreateBucketAsync("etag-match-bkt", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("etag-match-bkt", "matched.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("etag-match-bkt", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("etag-match-bkt", "matched.bin");
 
         using var data = new MemoryStream(new byte[] { 1, 2, 3 });
-        string partEtag = await _fileBackend.UploadPartAsync("etag-match-bkt", "matched.bin", init.UploadId, 1, data, 3);
+        string partEtag = await _fileBackend.UploadPartService!.UploadPartAsync("etag-match-bkt", "matched.bin", init.UploadId, 1, data, 3);
 
         var completeUpload = new CompleteMultipartUpload
         {
@@ -638,33 +825,35 @@ public class SecurityRemediationTests
             }
         };
 
-        var res = await _fileBackend.CompleteMultipartUploadAsync("etag-match-bkt", "matched.bin", init.UploadId, completeUpload);
+        var res = await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("etag-match-bkt", "matched.bin", init.UploadId, completeUpload);
         res.ETag.Should().NotBeNullOrEmpty();
     }
 
     [TestMethod]
     public async Task FileSystemStorageBackend_GetUploadState_CorruptedOrMissingInfo()
     {
-        await _fileBackend.CreateBucketAsync("corrupt-bkt", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("corrupt-bkt", "file.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("corrupt-bkt", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("corrupt-bkt", "file.bin");
 
         // Overwrite .uploadinfo with single line or corrupted data
-        string stagingDir = Path.Combine(_tempDir, ".uploads", init.UploadId);
+        string stagingDir = Path.Combine(_uploadsDir, init.UploadId);
         string infoPath = Path.Combine(stagingDir, ".uploadinfo");
         File.WriteAllText(infoPath, "only_one_line");
 
-        var newBackend = new FileSystemStorageBackend(_tempDir);
-        // UploadState returns null because file has < 2 lines, fallback proceeds gracefully
+        var newBackend = new FileSystemStorageBackend(_tempDir, _uploadsDir);
         using var data = new MemoryStream(new byte[] { 1 });
-        string partEtag = await newBackend.UploadPartAsync("corrupt-bkt", "file.bin", init.UploadId, 1, data, 1);
-        partEtag.Should().NotBeNullOrEmpty();
+        var actCorrupt = async () => await newBackend.UploadPartService!.UploadPartAsync(
+            "corrupt-bkt", "file.bin", init.UploadId, 1, data, 1);
+        (await actCorrupt.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchUpload);
 
         // Test file locked with FileShare.None to hit catch block
         using (var lockStream = new FileStream(infoPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             using var data2 = new MemoryStream(new byte[] { 2 });
-            string partEtag2 = await newBackend.UploadPartAsync("corrupt-bkt", "file.bin", init.UploadId, 1, data2, 1);
-            partEtag2.Should().NotBeNullOrEmpty();
+            var actLocked = async () => await newBackend.UploadPartService!.UploadPartAsync(
+                "corrupt-bkt", "file.bin", init.UploadId, 1, data2, 1);
+            await actLocked.Should().ThrowAsync<IOException>();
         }
     }
 
@@ -672,25 +861,25 @@ public class SecurityRemediationTests
     public async Task InMemoryStorageBackend_Validation_And_Multipart_Branches()
     {
         var mem = new InMemoryStorageBackend();
-        await mem.CreateBucketAsync("mem-bucket", null);
-        var init = await mem.CreateMultipartUploadAsync("mem-bucket", "item.bin");
+        await mem.CreateBucketService!.CreateBucketAsync("mem-bucket", null);
+        var init = await mem.CreateMultipartUploadService!.CreateMultipartUploadAsync("mem-bucket", "item.bin");
 
         // Invalid part numbers < 1 or > 10000 on UploadPartAsync
         using var stream1 = new MemoryStream(new byte[] { 1 });
-        Func<Task> actZero = async () => await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 0, stream1, 1);
+        Func<Task> actZero = async () => await mem.UploadPartService!.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 0, stream1, 1);
         (await actZero.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
 
         using var stream2 = new MemoryStream(new byte[] { 1 });
-        Func<Task> actLarge = async () => await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 10001, stream2, 1);
+        Func<Task> actLarge = async () => await mem.UploadPartService!.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 10001, stream2, 1);
         (await actLarge.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidArgument);
 
         // Upload valid parts 1 and 2
         using var streamPart1 = new MemoryStream(new byte[] { 10, 20 });
-        string etag1 = await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 1, streamPart1, 2);
+        string etag1 = await mem.UploadPartService!.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 1, streamPart1, 2);
         using var streamPart2 = new MemoryStream(new byte[] { 30, 40 });
-        string etag2 = await mem.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 2, streamPart2, 2);
+        string etag2 = await mem.UploadPartService!.UploadPartAsync("mem-bucket", "item.bin", init.UploadId, 2, streamPart2, 2);
 
         // CompleteMultipartUpload with bad order [2, 1]
         var badOrder = new CompleteMultipartUpload
@@ -701,7 +890,7 @@ public class SecurityRemediationTests
                 new Part { PartNumber = 1, ETag = etag1 }
             }
         };
-        Func<Task> actOrder = async () => await mem.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, badOrder);
+        Func<Task> actOrder = async () => await mem.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, badOrder);
         (await actOrder.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidPartOrder);
 
@@ -714,7 +903,7 @@ public class SecurityRemediationTests
                 new Part { PartNumber = 5, ETag = etag2 }
             }
         };
-        Func<Task> actMissing = async () => await mem.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, missingPart);
+        Func<Task> actMissing = async () => await mem.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, missingPart);
         (await actMissing.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidPart);
 
@@ -728,7 +917,7 @@ public class SecurityRemediationTests
                 new Part { PartNumber = 2, ETag = etag2 }
             }
         };
-        Func<Task> actEtag = async () => await mem.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, mismatchedEtag);
+        Func<Task> actEtag = async () => await mem.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mem-bucket", "item.bin", init.UploadId, mismatchedEtag);
         (await actEtag.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.InvalidPart);
     }
@@ -739,9 +928,9 @@ public class SecurityRemediationTests
         var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
 
-        await _fileBackend.CreateBucketAsync("cache-bucket", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("cache-bucket", null);
         using var data = new MemoryStream(new byte[] { 1, 2, 3, 4, 5 });
-        string etag = await _fileBackend.PutObjectAsync("cache-bucket", "cached.txt", data, 5, "text/plain");
+        string etag = await _fileBackend.PutObjectService!.PutObjectAsync("cache-bucket", "cached.txt", data, 5, "text/plain");
 
         // 1. HEAD request with matching If-None-Match -> 304
         var headReq = new S3Request(
@@ -800,8 +989,8 @@ public class SecurityRemediationTests
         var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
 
-        await _fileBackend.CreateBucketAsync("bounds-bucket", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("bounds-bucket", "data.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("bounds-bucket", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("bounds-bucket", "data.bin");
 
         // ObjectUploadPart with invalid PartNumber = 0
         var reqPartZero = new S3Request(
@@ -838,9 +1027,9 @@ public class SecurityRemediationTests
         var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
 
-        await _fileBackend.CreateBucketAsync("cond-bucket", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("cond-bucket", null);
         using var data = new MemoryStream(new byte[] { 10, 20 });
-        string etag = await _fileBackend.PutObjectAsync("cond-bucket", "obj.bin", data, 2, "application/octet-stream");
+        string etag = await _fileBackend.PutObjectService!.PutObjectAsync("cond-bucket", "obj.bin", data, 2, "application/octet-stream");
 
         // If-Unmodified-Since in past (object modified after that) -> 412 PreconditionFailed
         string pastDate = DateTime.UtcNow.AddDays(-1).ToString("r");
@@ -962,9 +1151,9 @@ public class SecurityRemediationTests
         var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
 
-        await _fileBackend.CreateBucketAsync("copysrc-bucket", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("copysrc-bucket", null);
         using var data = new MemoryStream(new byte[] { 1, 2, 3 });
-        string etag = await _fileBackend.PutObjectAsync("copysrc-bucket", "src.bin", data, 3, "application/octet-stream");
+        string etag = await _fileBackend.PutObjectService!.PutObjectAsync("copysrc-bucket", "src.bin", data, 3, "application/octet-stream");
 
         // 1. CopySourceIfMatch mismatch -> PreconditionFailed
         var reqMatchFail = new S3Request(
@@ -1093,7 +1282,7 @@ public class SecurityRemediationTests
         };
         var headers1 = new Dictionary<string, string[]> { ["host"] = new[] { "127.0.0.1:9000" } };
 
-        Func<Task> act1 = async () => await server.ReceiveRequestAsync("GET", "/b/k", queryParameters: queryInvalidExp, headers: headers1);
+        Func<Task> act1 = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", queryParameters: queryInvalidExp, headers: headers1);
         var ex1 = await act1.Should().ThrowAsync<S3Exception>();
         ex1.Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
 
@@ -1109,7 +1298,7 @@ public class SecurityRemediationTests
         };
         var headers2 = new Dictionary<string, string[]> { ["host"] = new[] { "127.0.0.1:9000" } };
 
-        Func<Task> act2 = async () => await server.ReceiveRequestAsync("GET", "/b/k", queryParameters: queryExpired, headers: headers2);
+        Func<Task> act2 = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", queryParameters: queryExpired, headers: headers2);
         var ex2 = await act2.Should().ThrowAsync<S3Exception>();
         ex2.Which.Error.Code.Should().Be(ErrorCode.AccessDenied);
 
@@ -1121,7 +1310,7 @@ public class SecurityRemediationTests
             ["x-amz-date"] = new[] { DateTime.UtcNow.AddMinutes(-60).ToString(Constants.AmazonTimestampFormatCompact) }
         };
 
-        Func<Task> act3 = async () => await server.ReceiveRequestAsync("GET", "/b/k", headers: headers3);
+        Func<Task> act3 = async () => await server.ReceiveRequestAsync("GET", "/validbucket/k", headers: headers3);
         var ex3 = await act3.Should().ThrowAsync<S3Exception>();
         ex3.Which.Error.Code.Should().Be(ErrorCode.RequestTimeTooSkewed);
     }
@@ -1130,103 +1319,110 @@ public class SecurityRemediationTests
     public async Task FileSystemBackend_NullUploadState_WhenUploadInfoMissing_CoversFalseBranches()
     {
         string fakeUploadId = Guid.NewGuid().ToString("N");
-        string stagingDir = Path.Combine(_tempDir, ".uploads", fakeUploadId);
+        string stagingDir = Path.Combine(_uploadsDir, fakeUploadId);
         Directory.CreateDirectory(stagingDir);
 
         // 1. CompleteMultipartUploadAsync when upload == null
-        Func<Task> actComplete = async () => await _fileBackend.CompleteMultipartUploadAsync("some-bucket", "some-key", fakeUploadId, new CompleteMultipartUpload());
+        Func<Task> actComplete = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("some-bucket", "some-key", fakeUploadId, new CompleteMultipartUpload());
         await actComplete.Should().ThrowAsync<S3Exception>();
 
         // 2. AbortMultipartUploadAsync when upload == null
-        await _fileBackend.AbortMultipartUploadAsync("some-bucket", "some-key", fakeUploadId);
-        Directory.Exists(stagingDir).Should().BeFalse();
+        var actAbort = async () => await _fileBackend.AbortMultipartUploadService!.AbortMultipartUploadAsync("some-bucket", "some-key", fakeUploadId);
+        (await actAbort.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchUpload);
+        Directory.Exists(stagingDir).Should().BeTrue();
 
         // 3. ListPartsAsync when upload == null
-        Directory.CreateDirectory(stagingDir);
-        var listParts = await _fileBackend.ListPartsAsync("some-bucket", "some-key", fakeUploadId);
-        listParts.Parts.Should().BeEmpty();
+        var actList = async () => await _fileBackend.ListPartsService!.ListPartsAsync("some-bucket", "some-key", fakeUploadId);
+        (await actList.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.NoSuchUpload);
     }
 
     [TestMethod]
     public async Task FileSystemBackend_CompleteMultipartUpload_NullPartsVariations()
     {
-        await _fileBackend.CreateBucketAsync("parts-bucket", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("parts-bucket", "parts.bin");
-        string stagingDir = Path.Combine(_tempDir, ".uploads", init.UploadId);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("parts-bucket", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("parts-bucket", "parts.bin");
+        string stagingDir = Path.Combine(_uploadsDir, init.UploadId);
 
         // Write a part file directly so fallback listing works
         File.WriteAllBytes(Path.Combine(stagingDir, "1.part"), new byte[] { 1, 2, 3 });
 
         // parts == null
-        var res1 = await _fileBackend.CompleteMultipartUploadAsync("parts-bucket", "parts.bin", init.UploadId, null!);
-        res1.Bucket.Should().Be("parts-bucket");
+        var act1 = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("parts-bucket", "parts.bin", init.UploadId, null!);
+        (await act1.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
 
         // parts.Parts == null
-        var init2 = await _fileBackend.CreateMultipartUploadAsync("parts-bucket", "parts2.bin");
-        string stagingDir2 = Path.Combine(_tempDir, ".uploads", init2.UploadId);
+        var init2 = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("parts-bucket", "parts2.bin");
+        string stagingDir2 = Path.Combine(_uploadsDir, init2.UploadId);
         File.WriteAllBytes(Path.Combine(stagingDir2, "1.part"), new byte[] { 1, 2, 3 });
 
-        var res2 = await _fileBackend.CompleteMultipartUploadAsync("parts-bucket", "parts2.bin", init2.UploadId, new CompleteMultipartUpload { Parts = null! });
-        res2.Bucket.Should().Be("parts-bucket");
+        var act2 = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("parts-bucket", "parts2.bin", init2.UploadId, new CompleteMultipartUpload { Parts = null! });
+        (await act2.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
     }
 
     [TestMethod]
     public async Task FileSystemBackend_CompleteMultipartUpload_EtagMissingFallback()
     {
         _fileBackend.ValidatePartETags = true;
-        await _fileBackend.CreateBucketAsync("etag-missing-bkt", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("etag-missing-bkt", "item.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("etag-missing-bkt", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("etag-missing-bkt", "item.bin");
         using var ms = new MemoryStream(new byte[] { 1, 2, 3 });
-        string partEtag = await _fileBackend.UploadPartAsync("etag-missing-bkt", "item.bin", init.UploadId, 1, ms, 3);
+        string partEtag = await _fileBackend.UploadPartService!.UploadPartAsync("etag-missing-bkt", "item.bin", init.UploadId, 1, ms, 3);
 
         // Delete .etag file to trigger File.Exists(etagPath) == false
-        string etagPath = Path.Combine(_tempDir, ".uploads", init.UploadId, "1.part.etag");
+        string etagPath = Path.Combine(_uploadsDir, init.UploadId, "1.part.etag");
         if (File.Exists(etagPath)) File.Delete(etagPath);
 
-        // If part etag in CompleteMultipartUpload is "\"\"" or empty, recordedEtag falls back to "\"\"" and matches!
         var complete = new CompleteMultipartUpload
         {
-            Parts = new List<Part> { new Part { PartNumber = 1, ETag = "\"\"" } }
+            Parts = new List<Part> { new Part { PartNumber = 1, ETag = partEtag } }
         };
-        var res = await _fileBackend.CompleteMultipartUploadAsync("etag-missing-bkt", "item.bin", init.UploadId, complete);
-        res.Bucket.Should().Be("etag-missing-bkt");
+        var act = async () => await _fileBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+            "etag-missing-bkt", "item.bin", init.UploadId, complete);
+        (await act.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
     }
 
     [TestMethod]
     public async Task FileSystemBackend_DeleteMultipleObjects_WhenDeleteThrowsNonS3Exception_RecordsInternalError()
     {
-        await _fileBackend.CreateBucketAsync("del-mult-bkt", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("del-mult-bkt", null);
 
         var req = new DeleteMultiple
         {
             Objects = new List<SharpS3.Models.Object>
             {
-                new SharpS3.Models.Object("bad\0key")
+                new SharpS3.Models.Object(new string('a', 1025))
             }
         };
 
-        var res = await _fileBackend.DeleteMultipleObjectsAsync("del-mult-bkt", req);
+        var res = await _fileBackend.DeleteMultipleObjectsService!.DeleteMultipleObjectsAsync("del-mult-bkt", req);
         res.Errors.Should().NotBeEmpty();
-        res.Errors[0].Code.Should().Be(ErrorCode.InternalError);
+        res.Errors[0].Code.Should().Be(ErrorCode.KeyTooLongError);
     }
 
     [TestMethod]
     public async Task InMemoryBackend_CompleteMultipartUpload_NullPartsVariations()
     {
-        await _memBackend.CreateBucketAsync("mem-bkt", null);
-        var init = await _memBackend.CreateMultipartUploadAsync("mem-bkt", "obj.bin");
-        await _memBackend.UploadPartAsync("mem-bkt", "obj.bin", init.UploadId, 1, new MemoryStream(new byte[] { 1 }), 1);
+        await _memBackend.CreateBucketService!.CreateBucketAsync("mem-bkt", null);
+        var init = await _memBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mem-bkt", "obj.bin");
+        await _memBackend.UploadPartService!.UploadPartAsync("mem-bkt", "obj.bin", init.UploadId, 1, new MemoryStream(new byte[] { 1 }), 1);
 
         // parts == null
-        var res1 = await _memBackend.CompleteMultipartUploadAsync("mem-bkt", "obj.bin", init.UploadId, null!);
-        res1.Bucket.Should().Be("mem-bkt");
+        var act1 = async () => await _memBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mem-bkt", "obj.bin", init.UploadId, null!);
+        (await act1.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
 
         // parts.Parts == null
-        var init2 = await _memBackend.CreateMultipartUploadAsync("mem-bkt", "obj2.bin");
-        await _memBackend.UploadPartAsync("mem-bkt", "obj2.bin", init2.UploadId, 1, new MemoryStream(new byte[] { 1 }), 1);
+        var init2 = await _memBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("mem-bkt", "obj2.bin");
+        await _memBackend.UploadPartService!.UploadPartAsync("mem-bkt", "obj2.bin", init2.UploadId, 1, new MemoryStream(new byte[] { 1 }), 1);
 
-        var res2 = await _memBackend.CompleteMultipartUploadAsync("mem-bkt", "obj2.bin", init2.UploadId, new CompleteMultipartUpload { Parts = null! });
-        res2.Bucket.Should().Be("mem-bkt");
+        var act2 = async () => await _memBackend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync("mem-bkt", "obj2.bin", init2.UploadId, new CompleteMultipartUpload { Parts = null! });
+        (await act2.Should().ThrowAsync<S3Exception>())
+            .Which.Error!.Code.Should().Be(ErrorCode.InvalidPart);
     }
 
     [TestMethod]
@@ -1235,6 +1431,7 @@ public class SecurityRemediationTests
         // 1. AllowedCorsOrigins == null with Origin header -> covers AllowedCorsOrigins != null being false
         var settingsNullOrigins = new SharpS3Settings
         {
+            EnableSignatures = false,
             EmitCorsHeaders = true,
             AllowedCorsOrigins = null
         };
@@ -1257,6 +1454,7 @@ public class SecurityRemediationTests
         // 2. AllowedCorsOrigins empty list (Count == 0) and origin header empty array (RetrieveHeaderValue null)
         var settingsEmpty = new SharpS3Settings
         {
+            EnableSignatures = false,
             EmitCorsHeaders = true,
             AllowedCorsOrigins = new List<string>()
         };
@@ -1282,16 +1480,16 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task S3RequestDispatcher_ConditionalHeaders_CoverageCompletion()
     {
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_memBackend, settings);
 
         // 1. EvaluateConditionalHeaders with etag == null
-        var dummyReq = new S3Request("GET", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]> { ["host"] = new[] { "localhost" } }, Stream.Null, settings);
+        var dummyReq = new S3Request("GET", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]> { ["host"] = new[] { "localhost" } }, Stream.Null, settings);
         S3RequestDispatcher.EvaluateConditionalHeaders(dummyReq, null, DateTime.UtcNow, out bool notMod);
         notMod.Should().BeFalse();
 
         // 2. IfMatch with "*"
-        var reqIfMatchStar = new S3Request("GET", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
+        var reqIfMatchStar = new S3Request("GET", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
             ["if-match"] = new[] { "*" }
@@ -1299,7 +1497,7 @@ public class SecurityRemediationTests
         S3RequestDispatcher.EvaluateConditionalHeaders(reqIfMatchStar, "\"any-etag\"", DateTime.UtcNow, out bool _);
 
         // 3. IfNoneMatch with "*"
-        var reqIfNoneMatchStar = new S3Request("GET", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
+        var reqIfNoneMatchStar = new S3Request("GET", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
             ["if-none-match"] = new[] { "*" }
@@ -1308,7 +1506,7 @@ public class SecurityRemediationTests
         notModStar.Should().BeTrue();
 
         // 4. IfModifiedSince with HEAD method
-        var reqHeadMod = new S3Request("HEAD", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
+        var reqHeadMod = new S3Request("HEAD", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
             ["if-modified-since"] = new[] { DateTime.UtcNow.AddMinutes(5).ToString("r") }
@@ -1317,7 +1515,7 @@ public class SecurityRemediationTests
         headNotMod.Should().BeTrue();
 
         // 5. IfModifiedSince with non-GET/HEAD method (PUT)
-        var reqPutMod = new S3Request("PUT", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
+        var reqPutMod = new S3Request("PUT", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
             ["if-modified-since"] = new[] { DateTime.UtcNow.AddMinutes(5).ToString("r") }
@@ -1329,7 +1527,7 @@ public class SecurityRemediationTests
         S3RequestDispatcher.EvaluateCopySourceConditionalHeaders(dummyReq, null, DateTime.UtcNow);
 
         // 7. CopySourceIfMatch with "*"
-        var reqCopyMatchStar = new S3Request("PUT", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
+        var reqCopyMatchStar = new S3Request("PUT", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
             ["x-amz-copy-source-if-match"] = new[] { "*" }
@@ -1337,7 +1535,7 @@ public class SecurityRemediationTests
         S3RequestDispatcher.EvaluateCopySourceConditionalHeaders(reqCopyMatchStar, "\"any-etag\"", DateTime.UtcNow);
 
         // 8. CopySourceIfNoneMatch with "*"
-        var reqCopyNoneMatchStar = new S3Request("PUT", "/b/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
+        var reqCopyNoneMatchStar = new S3Request("PUT", "/validbucket/k", new Dictionary<string, string>(), new Dictionary<string, string[]>
         {
             ["host"] = new[] { "localhost" },
             ["x-amz-copy-source-if-none-match"] = new[] { "*" }
@@ -1349,8 +1547,8 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task S3RequestDispatcher_PutObject_ConditionalNonExistent_And_EmptyIfMatch()
     {
-        await _memBackend.CreateBucketAsync("new-bucket", null);
-        var settings = new SharpS3Settings();
+        await _memBackend.CreateBucketService!.CreateBucketAsync("new-bucket", null);
+        var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_memBackend, settings);
 
         // 1. PUT on non-existent object with If-None-Match: * (req.IfMatch is null)
@@ -1392,13 +1590,13 @@ public class SecurityRemediationTests
     [TestMethod]
     public async Task S3RequestDispatcher_UploadPartCopy_PartNumberTooHigh_ThrowsInvalidArgument()
     {
-        var settings = new SharpS3Settings();
+        var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_memBackend, settings);
 
         // 1. PartNumber < 1 (e.g. 0)
         var reqZero = new S3Request(
             "PUT",
-            "/b/k",
+            "/validbucket/k",
             new Dictionary<string, string>
             {
                 ["uploadId"] = "up1",
@@ -1419,7 +1617,7 @@ public class SecurityRemediationTests
         // 2. PartNumber > 10000 (e.g. 10001)
         var reqHigh = new S3Request(
             "PUT",
-            "/b/k",
+            "/validbucket/k",
             new Dictionary<string, string>
             {
                 ["uploadId"] = "up1",
@@ -1466,44 +1664,34 @@ public class SecurityRemediationTests
     }
 
     [TestMethod]
-    public async Task FileSystemStorageBackend_WindowsReservedNames_InKeys_ThrowsInvalidRequest()
+    public async Task FileSystemStorageBackend_WindowsReservedNames_InKeys_RoundTripSafely()
     {
-        await _fileBackend.CreateBucketAsync("reserved-bkt", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("reserved-bkt", null);
 
-        // Reserved base names like CON, AUX.txt, COM1/sub, PRN
-        Func<Task> act1 = async () => _fileBackend.GetObjectMetadataAsync("reserved-bkt", "con");
-        (await act1.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
-
-        Func<Task> act2 = async () => _fileBackend.GetObjectMetadataAsync("reserved-bkt", "folder/aux.txt");
-        (await act2.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
-
-        Func<Task> act3 = async () => _fileBackend.GetObjectMetadataAsync("reserved-bkt", "sub/com1/file.dat");
-        (await act3.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
-
-        Func<Task> act4 = async () => _fileBackend.GetObjectMetadataAsync("reserved-bkt", "prn");
-        (await act4.Should().ThrowAsync<S3Exception>())
-            .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
+        foreach (string key in new[] { "con", "folder/aux.txt", "sub/com1/file.dat", "prn" })
+        {
+            await _fileBackend.PutObjectService!.PutObjectAsync(
+                "reserved-bkt", key, new MemoryStream(new byte[] { 1 }), 1, "application/octet-stream");
+            (await _fileBackend.GetObjectMetadataService!.GetObjectMetadataAsync("reserved-bkt", key)).Should().NotBeNull();
+        }
     }
 
     [TestMethod]
     public async Task FileSystemStorageBackend_MultipartUpload_KeyWithNewlines_PreservedCorrectly()
     {
-        await _fileBackend.CreateBucketAsync("newline-bkt", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("newline-bkt", null);
         string complexKey = "line1\nline2\r\nline3 with spaces.txt";
 
-        var init = await _fileBackend.CreateMultipartUploadAsync("newline-bkt", complexKey);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("newline-bkt", complexKey);
 
         // Simulate restarting backend to force recovery from .uploadinfo
-        var restartedBackend = new FileSystemStorageBackend(_tempDir);
+        var restartedBackend = new FileSystemStorageBackend(_tempDir, _uploadsDir);
 
         using var partData = new MemoryStream(new byte[] { 1, 2, 3 });
-        string partEtag = await restartedBackend.UploadPartAsync("newline-bkt", complexKey, init.UploadId, 1, partData, 3);
+        string partEtag = await restartedBackend.UploadPartService!.UploadPartAsync("newline-bkt", complexKey, init.UploadId, 1, partData, 3);
         partEtag.Should().NotBeNullOrEmpty();
 
-        var parts = await restartedBackend.ListPartsAsync("newline-bkt", complexKey, init.UploadId);
+        var parts = await restartedBackend.ListPartsService!.ListPartsAsync("newline-bkt", complexKey, init.UploadId);
         parts.Key.Should().Be(complexKey);
         parts.Parts.Should().HaveCount(1);
     }
@@ -1513,7 +1701,7 @@ public class SecurityRemediationTests
     {
         var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
-        await _fileBackend.CreateBucketAsync("sha-bkt", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("sha-bkt", null);
 
         byte[] payloadData = Encoding.UTF8.GetBytes("hello sha256 verification test");
         using var sha = System.Security.Cryptography.SHA256.Create();
@@ -1537,7 +1725,7 @@ public class SecurityRemediationTests
         validResp.StatusCode.Should().Be(200);
 
         // Object exists and content is verified
-        var meta = await _fileBackend.GetObjectMetadataAsync("sha-bkt", "item.txt");
+        var meta = await _fileBackend.GetObjectMetadataService!.GetObjectMetadataAsync("sha-bkt", "item.txt");
         meta.Should().NotBeNull();
 
         // 2. Mismatched SHA-256 throws XAmzContentSHA256Mismatch and cleans up
@@ -1560,7 +1748,7 @@ public class SecurityRemediationTests
         ex.Which.Error.Code.Should().Be(ErrorCode.XAmzContentSHA256Mismatch);
 
         // Cleaned up after mismatch failure
-        var deletedMeta = await _fileBackend.GetObjectMetadataAsync("sha-bkt", "mismatch.txt");
+        var deletedMeta = await _fileBackend.GetObjectMetadataService!.GetObjectMetadataAsync("sha-bkt", "mismatch.txt");
         deletedMeta.Should().BeNull();
     }
 
@@ -1569,7 +1757,7 @@ public class SecurityRemediationTests
     {
         var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
-        await _fileBackend.CreateBucketAsync("md5-bkt", null);
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("md5-bkt", null);
 
         byte[] payloadData = Encoding.UTF8.GetBytes("hello content-md5 validation");
         using var md5 = System.Security.Cryptography.MD5.Create();
@@ -1611,7 +1799,7 @@ public class SecurityRemediationTests
         var ex = await actBad.Should().ThrowAsync<S3Exception>();
         ex.Which.Error.Code.Should().Be(ErrorCode.BadDigest);
 
-        var deletedMeta = await _fileBackend.GetObjectMetadataAsync("md5-bkt", "badfile.txt");
+        var deletedMeta = await _fileBackend.GetObjectMetadataService!.GetObjectMetadataAsync("md5-bkt", "badfile.txt");
         deletedMeta.Should().BeNull();
     }
 
@@ -1620,8 +1808,8 @@ public class SecurityRemediationTests
     {
         var settings = new SharpS3Settings { EnableSignatures = false };
         var dispatcher = new S3RequestDispatcher(_fileBackend, settings);
-        await _fileBackend.CreateBucketAsync("part-bkt", null);
-        var init = await _fileBackend.CreateMultipartUploadAsync("part-bkt", "part-data.bin");
+        await _fileBackend.CreateBucketService!.CreateBucketAsync("part-bkt", null);
+        var init = await _fileBackend.CreateMultipartUploadService!.CreateMultipartUploadAsync("part-bkt", "part-data.bin");
 
         byte[] partBytes = Encoding.UTF8.GetBytes("part chunk payload");
         using var sha = System.Security.Cryptography.SHA256.Create();
@@ -1695,6 +1883,110 @@ public class SecurityRemediationTests
         Func<Task> actBadMd5 = async () => await dispatcher.DispatchAsync(badMd5PartReq);
         (await actBadMd5.Should().ThrowAsync<S3Exception>())
             .Which.Error.Code.Should().Be(ErrorCode.BadDigest);
+    }
+
+    [TestMethod]
+    public async Task PutObject_InvalidPayloadHash_IsRejectedBeforeStorageBackendIsCalled()
+    {
+        int putCalls = 0;
+        var backend = new CallbackStorageBackend
+        {
+            PutObject = (bucket, key, data, length, contentType, metadata, sse, algorithm, customerKey, customerKeyMd5, kmsKeyId, token) =>
+            {
+                putCalls++;
+                return Task.FromResult("\"etag\"");
+            }
+        };
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        byte[] payload = Encoding.UTF8.GetBytes("must not be persisted");
+        var request = new S3Request(
+            "PUT",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                ["content-length"] = new[] { payload.Length.ToString() },
+                ["x-amz-content-sha256"] = new[] { new string('0', 64) }
+            },
+            new MemoryStream(payload));
+
+        Func<Task> act = async () => await dispatcher.DispatchAsync(request);
+        (await act.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.XAmzContentSHA256Mismatch);
+        putCalls.Should().Be(0);
+    }
+
+    [TestMethod]
+    public async Task UploadPart_InvalidPayloadHash_IsRejectedBeforeStorageBackendIsCalled()
+    {
+        int uploadPartCalls = 0;
+        var backend = new CallbackStorageBackend
+        {
+            UploadPart = (bucket, key, uploadId, partNumber, data, length, token) =>
+            {
+                uploadPartCalls++;
+                return Task.FromResult("\"etag\"");
+            }
+        };
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        byte[] payload = Encoding.UTF8.GetBytes("must not be persisted");
+        var request = new S3Request(
+            "PUT",
+            "/bucket/key",
+            new Dictionary<string, string>
+            {
+                ["uploadId"] = "upload-id",
+                ["partNumber"] = "1"
+            },
+            new Dictionary<string, string[]>
+            {
+                ["content-length"] = new[] { payload.Length.ToString() },
+                ["content-md5"] = new[] { Convert.ToBase64String(new byte[16]) }
+            },
+            new MemoryStream(payload));
+
+        Func<Task> act = async () => await dispatcher.DispatchAsync(request);
+        (await act.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.BadDigest);
+        uploadPartCalls.Should().Be(0);
+    }
+
+    [TestMethod]
+    public async Task PutObject_VerifiedPayloadLengthMismatch_IsRejectedBeforeStorageBackendIsCalled()
+    {
+        int putCalls = 0;
+        var backend = new CallbackStorageBackend
+        {
+            PutObject = (bucket, key, data, length, contentType, metadata, sse, algorithm, customerKey, customerKeyMd5, kmsKeyId, token) =>
+            {
+                putCalls++;
+                return Task.FromResult("\"etag\"");
+            }
+        };
+        var dispatcher = new S3RequestDispatcher(backend, TestSharpS3Settings.Unsigned());
+        byte[] payload = Encoding.UTF8.GetBytes("verified payload");
+        using var md5 = System.Security.Cryptography.MD5.Create();
+        string contentMd5 = Convert.ToBase64String(md5.ComputeHash(payload));
+
+        S3Request CreateRequest(int declaredLength) => new(
+            "PUT",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                ["content-length"] = new[] { declaredLength.ToString() },
+                ["content-md5"] = new[] { contentMd5 }
+            },
+            new MemoryStream(payload));
+
+        Func<Task> actTooManyBytes = async () => await dispatcher.DispatchAsync(CreateRequest(payload.Length - 1));
+        (await actTooManyBytes.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.EntityTooLarge);
+
+        Func<Task> actIncompleteBody = async () => await dispatcher.DispatchAsync(CreateRequest(payload.Length + 1));
+        (await actIncompleteBody.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.IncompleteBody);
+        putCalls.Should().Be(0);
     }
 
     [TestMethod]

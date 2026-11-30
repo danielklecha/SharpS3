@@ -40,7 +40,12 @@ public class SharpS3Server : ISharpS3Server
     /// </summary>
     public SharpS3Server(SharpS3Settings? settings = null)
     {
-        _Settings = settings ?? new SharpS3Settings();
+        _Settings = settings ?? new SharpS3Settings
+        {
+            EnableSignatures = true,
+            ValidateSignaturesBeforePreRequestHandler = true
+        };
+        _Settings.ValidateConfiguration();
         Telemetry = new S3ServerTelemetry(_Settings.Telemetry, () => _Settings, () => true);
     }
 
@@ -53,6 +58,7 @@ public class SharpS3Server : ISharpS3Server
         Stream? bodyStream = null,
         CancellationToken cancellationToken = default)
     {
+        _Settings.ValidateConfiguration();
         RequestTelemetry? rt = Telemetry.BeginRequest();
         RequestTelemetry.Current = rt;
 
@@ -73,6 +79,8 @@ public class SharpS3Server : ISharpS3Server
             }
 
             rt?.Describe(request);
+            SharpS3Log.Write(_Settings, l => l.S3Requests, () =>
+                $"Parsed {request.HttpMethod} {request.RawPath} as {request.RequestType} ({request.RequestStyle}) bucket='{request.Bucket}' key='{request.Key}'");
 
             if (request.ValidationError != null)
             {

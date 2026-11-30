@@ -93,7 +93,7 @@ public class S3RequestTests
         {
             ["range"] = new[] { "bytes=-500" }
         };
-        var req = CreateRequest("GET", "/b/k", headers: headers);
+        var req = CreateRequest("GET", "/validbucket/k", headers: headers);
         req.RequestType.Should().Be(S3RequestType.ObjectReadRange);
         req.RangeStart.Should().BeNull();
         req.RangeSuffixLength.Should().Be(500);
@@ -106,7 +106,7 @@ public class S3RequestTests
         {
             ["range"] = new[] { "bytes=0-500" }
         };
-        var req2 = CreateRequest("GET", "/b/k", headers: headers2);
+        var req2 = CreateRequest("GET", "/validbucket/k", headers: headers2);
         req2.RequestType.Should().Be(S3RequestType.ObjectReadRange);
         req2.RouteSuffixRangeAsObjectRead();
         req2.RequestType.Should().Be(S3RequestType.ObjectReadRange);
@@ -217,15 +217,14 @@ public class S3RequestTests
     [TestMethod]
     public void S3Request_AuthorizationHeaders_SigV2_And_SigV4()
     {
-        // SigV2 header
+        // SigV2 headers are rejected during request parsing.
         var headersV2 = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
             ["authorization"] = new[] { "AWS AKIAIOSFODNN7EXAMPLE:q61qOm55DONiGlmgZvQtAQEgPl7=" }
         };
-        var reqV2 = CreateRequest("GET", "/bucket/obj", headers: headersV2);
-        reqV2.SignatureVersion.Should().Be(S3SignatureVersion.Version2);
-        reqV2.AccessKey.Should().Be("AKIAIOSFODNN7EXAMPLE");
-        reqV2.Signature.Should().Be("q61qOm55DONiGlmgZvQtAQEgPl7=");
+        Action createV2Request = () => CreateRequest("GET", "/bucket/obj", headers: headersV2);
+        createV2Request.Should().Throw<S3Exception>()
+            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
 
         // SigV4 header
         var headersV4 = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
@@ -247,10 +246,67 @@ public class S3RequestTests
             ["Signature"] = "MYSIG"
         };
         var reqQuery = CreateRequest("GET", "/bucket/obj", query: queryAuth);
-        reqQuery.SignatureVersion.Should().Be(S3SignatureVersion.Version2);
+        reqQuery.SignatureVersion.Should().Be(S3SignatureVersion.Unknown);
         reqQuery.AccessKey.Should().Be("MYKEY");
         reqQuery.Signature.Should().Be("MYSIG");
         reqQuery.Expires.Should().Be("1234567890");
+    }
+
+    [TestMethod]
+    public void Constructor_MalformedQueryAndHeaderCredentials_ThrowsAuthorizationHeaderMalformed()
+    {
+        foreach (string credential in new[]
+        {
+            "key/20261126/us-east-1/s3",
+            "key//us-east-1/s3/aws4_request"
+        })
+        {
+            Action queryAct = () => CreateRequest(
+                "GET",
+                "/bucket/key",
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["X-Amz-Credential"] = credential
+                });
+            queryAct.Should().Throw<S3Exception>()
+                .Which.Error!.Code.Should().Be(ErrorCode.AuthorizationHeaderMalformed);
+
+            Action headerAct = () => CreateRequest(
+                "GET",
+                "/bucket/key",
+                headers: new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["authorization"] = new[]
+                    {
+                        $"AWS4-HMAC-SHA256 Credential={credential}, SignedHeaders=host, Signature=sig"
+                    }
+                });
+            headerAct.Should().Throw<S3Exception>()
+                .Which.Error!.Code.Should().Be(ErrorCode.AuthorizationHeaderMalformed);
+        }
+    }
+
+    [TestMethod]
+    public void Constructor_HandlesQueryBearingPathsEmptyKeysAndInvalidCopyRanges()
+    {
+        var pathWithQuery = CreateRequest("GET", "/validbucket/key?prefix=ignored");
+        pathWithQuery.Bucket.Should().Be("validbucket");
+        pathWithQuery.Key.Should().Be("key");
+
+        var emptyKey = CreateRequest("GET", "/validbucket/");
+        emptyKey.Bucket.Should().Be("validbucket");
+        emptyKey.Key.Should().BeNull();
+
+        var invalidCopyRange = CreateRequest(
+            "PUT",
+            "/validbucket/key",
+            headers: new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["x-amz-copy-source"] = new[] { "/sourcebucket/source-key" },
+                ["x-amz-copy-source-range"] = new[] { "not-a-byte-range" }
+            });
+        invalidCopyRange.ValidationError.Should().NotBeNull();
+        invalidCopyRange.ValidationError!.Error!.Code.Should().Be(ErrorCode.InvalidArgument);
     }
 
     [TestMethod]
@@ -360,11 +416,11 @@ public class S3RequestTests
         settings.FindMatchingBaseDomain = host => host.EndsWith(".custom.local") ? "custom.local" : null;
         var headersCustom = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
-            ["host"] = new[] { "b.custom.local" }
+            ["host"] = new[] { "testbucket.custom.local" }
         };
         var reqCustom = CreateRequest("GET", "/file.txt", headers: headersCustom, settings: settings);
         reqCustom.RequestStyle.Should().Be(S3RequestStyle.VirtualHostedStyle);
-        reqCustom.Bucket.Should().Be("b");
+        reqCustom.Bucket.Should().Be("testbucket");
     }
 
     [TestMethod]
@@ -372,65 +428,65 @@ public class S3RequestTests
     {
         // HEAD
         CreateRequest("HEAD", "/").RequestType.Should().Be(S3RequestType.ServiceExists);
-        CreateRequest("HEAD", "/b").RequestType.Should().Be(S3RequestType.BucketExists);
-        CreateRequest("HEAD", "/b/k").RequestType.Should().Be(S3RequestType.ObjectExists);
+        CreateRequest("HEAD", "/validbucket").RequestType.Should().Be(S3RequestType.BucketExists);
+        CreateRequest("HEAD", "/validbucket/k").RequestType.Should().Be(S3RequestType.ObjectExists);
 
         // GET Service & Bucket
         CreateRequest("GET", "/").RequestType.Should().Be(S3RequestType.ListBuckets);
-        CreateRequest("GET", "/b", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadAcl);
-        CreateRequest("GET", "/b", new() { ["location"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadLocation);
-        CreateRequest("GET", "/b", new() { ["logging"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadLogging);
-        CreateRequest("GET", "/b", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadTags);
-        CreateRequest("GET", "/b", new() { ["uploads"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadMultipartUploads);
-        CreateRequest("GET", "/b", new() { ["versions"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadVersions);
-        CreateRequest("GET", "/b", new() { ["versioning"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadVersioning);
-        CreateRequest("GET", "/b", new() { ["website"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadWebsite);
-        CreateRequest("GET", "/b").RequestType.Should().Be(S3RequestType.BucketRead);
+        CreateRequest("GET", "/validbucket", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadAcl);
+        CreateRequest("GET", "/validbucket", new() { ["location"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadLocation);
+        CreateRequest("GET", "/validbucket", new() { ["logging"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadLogging);
+        CreateRequest("GET", "/validbucket", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadTags);
+        CreateRequest("GET", "/validbucket", new() { ["uploads"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadMultipartUploads);
+        CreateRequest("GET", "/validbucket", new() { ["versions"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadVersions);
+        CreateRequest("GET", "/validbucket", new() { ["versioning"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadVersioning);
+        CreateRequest("GET", "/validbucket", new() { ["website"] = "" }).RequestType.Should().Be(S3RequestType.BucketReadWebsite);
+        CreateRequest("GET", "/validbucket").RequestType.Should().Be(S3RequestType.BucketRead);
 
         // GET Object
-        CreateRequest("GET", "/b/k", headers: new() { ["range"] = new[] { "bytes=0-10" } }).RequestType.Should().Be(S3RequestType.ObjectReadRange);
-        CreateRequest("GET", "/b/k", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadAcl);
-        CreateRequest("GET", "/b/k", new() { ["legal-hold"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadLegalHold);
-        CreateRequest("GET", "/b/k", new() { ["uploadId"] = "123" }).RequestType.Should().Be(S3RequestType.ObjectReadParts);
-        CreateRequest("GET", "/b/k", new() { ["retention"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadRetention);
-        CreateRequest("GET", "/b/k", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadTags);
-        CreateRequest("GET", "/b/k").RequestType.Should().Be(S3RequestType.ObjectRead);
+        CreateRequest("GET", "/validbucket/k", headers: new() { ["range"] = new[] { "bytes=0-10" } }).RequestType.Should().Be(S3RequestType.ObjectReadRange);
+        CreateRequest("GET", "/validbucket/k", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadAcl);
+        CreateRequest("GET", "/validbucket/k", new() { ["legal-hold"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadLegalHold);
+        CreateRequest("GET", "/validbucket/k", new() { ["uploadId"] = "123" }).RequestType.Should().Be(S3RequestType.ObjectReadParts);
+        CreateRequest("GET", "/validbucket/k", new() { ["retention"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadRetention);
+        CreateRequest("GET", "/validbucket/k", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.ObjectReadTags);
+        CreateRequest("GET", "/validbucket/k").RequestType.Should().Be(S3RequestType.ObjectRead);
 
         // PUT Bucket & Object
-        CreateRequest("PUT", "/b", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteAcl);
-        CreateRequest("PUT", "/b", new() { ["logging"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteLogging);
-        CreateRequest("PUT", "/b", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteTags);
-        CreateRequest("PUT", "/b", new() { ["versioning"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteVersioning);
-        CreateRequest("PUT", "/b", new() { ["website"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteWebsite);
-        CreateRequest("PUT", "/b").RequestType.Should().Be(S3RequestType.BucketWrite);
+        CreateRequest("PUT", "/validbucket", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteAcl);
+        CreateRequest("PUT", "/validbucket", new() { ["logging"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteLogging);
+        CreateRequest("PUT", "/validbucket", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteTags);
+        CreateRequest("PUT", "/validbucket", new() { ["versioning"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteVersioning);
+        CreateRequest("PUT", "/validbucket", new() { ["website"] = "" }).RequestType.Should().Be(S3RequestType.BucketWriteWebsite);
+        CreateRequest("PUT", "/validbucket").RequestType.Should().Be(S3RequestType.BucketWrite);
 
-        CreateRequest("PUT", "/b/k", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteTags);
-        CreateRequest("PUT", "/b/k", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteAcl);
-        CreateRequest("PUT", "/b/k", new() { ["legal-hold"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteLegalHold);
-        CreateRequest("PUT", "/b/k", new() { ["retention"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteRetention);
-        CreateRequest("PUT", "/b/k", new() { ["partNumber"] = "1", ["uploadId"] = "u1" }).RequestType.Should().Be(S3RequestType.ObjectUploadPart);
-        CreateRequest("PUT", "/b/k", new() { ["partNumber"] = "1", ["uploadId"] = "u1" }, headers: new() { ["x-amz-copy-source"] = new[] { "/src/k" } }).RequestType.Should().Be(S3RequestType.ObjectUploadPartCopy);
-        CreateRequest("PUT", "/b/k", headers: new() { ["x-amz-copy-source"] = new[] { "/src/k" } }).RequestType.Should().Be(S3RequestType.ObjectCopy);
-        CreateRequest("PUT", "/b/k").RequestType.Should().Be(S3RequestType.ObjectWrite);
+        CreateRequest("PUT", "/validbucket/k", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteTags);
+        CreateRequest("PUT", "/validbucket/k", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteAcl);
+        CreateRequest("PUT", "/validbucket/k", new() { ["legal-hold"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteLegalHold);
+        CreateRequest("PUT", "/validbucket/k", new() { ["retention"] = "" }).RequestType.Should().Be(S3RequestType.ObjectWriteRetention);
+        CreateRequest("PUT", "/validbucket/k", new() { ["partNumber"] = "1", ["uploadId"] = "u1" }).RequestType.Should().Be(S3RequestType.ObjectUploadPart);
+        CreateRequest("PUT", "/validbucket/k", new() { ["partNumber"] = "1", ["uploadId"] = "u1" }, headers: new() { ["x-amz-copy-source"] = new[] { "/validbucket/src" } }).RequestType.Should().Be(S3RequestType.ObjectUploadPartCopy);
+        CreateRequest("PUT", "/validbucket/k", headers: new() { ["x-amz-copy-source"] = new[] { "/validbucket/src" } }).RequestType.Should().Be(S3RequestType.ObjectCopy);
+        CreateRequest("PUT", "/validbucket/k").RequestType.Should().Be(S3RequestType.ObjectWrite);
 
         // POST
-        CreateRequest("POST", "/b", new() { ["delete"] = "" }).RequestType.Should().Be(S3RequestType.ObjectDeleteMultiple);
-        CreateRequest("POST", "/b/k", new() { ["restore"] = "" }).RequestType.Should().Be(S3RequestType.ObjectRestore);
-        CreateRequest("POST", "/b/k", new() { ["select"] = "", ["select-type"] = "2" }).RequestType.Should().Be(S3RequestType.ObjectSelectContent);
-        CreateRequest("POST", "/b/k", new() { ["uploadId"] = "u1" }).RequestType.Should().Be(S3RequestType.ObjectCompleteMultipartUpload);
-        CreateRequest("POST", "/b/k", new() { ["uploads"] = "" }).RequestType.Should().Be(S3RequestType.ObjectCreateMultipartUpload);
+        CreateRequest("POST", "/validbucket", new() { ["delete"] = "" }).RequestType.Should().Be(S3RequestType.ObjectDeleteMultiple);
+        CreateRequest("POST", "/validbucket/k", new() { ["restore"] = "" }).RequestType.Should().Be(S3RequestType.ObjectRestore);
+        CreateRequest("POST", "/validbucket/k", new() { ["select"] = "", ["select-type"] = "2" }).RequestType.Should().Be(S3RequestType.ObjectSelectContent);
+        CreateRequest("POST", "/validbucket/k", new() { ["uploadId"] = "u1" }).RequestType.Should().Be(S3RequestType.ObjectCompleteMultipartUpload);
+        CreateRequest("POST", "/validbucket/k", new() { ["uploads"] = "" }).RequestType.Should().Be(S3RequestType.ObjectCreateMultipartUpload);
 
         // DELETE
         CreateRequest("DELETE", "/").RequestType.Should().Be(S3RequestType.Unknown);
-        CreateRequest("DELETE", "/b", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.BucketDeleteAcl);
-        CreateRequest("DELETE", "/b", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.BucketDeleteTags);
-        CreateRequest("DELETE", "/b", new() { ["website"] = "" }).RequestType.Should().Be(S3RequestType.BucketDeleteWebsite);
-        CreateRequest("DELETE", "/b").RequestType.Should().Be(S3RequestType.BucketDelete);
+        CreateRequest("DELETE", "/validbucket", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.BucketDeleteAcl);
+        CreateRequest("DELETE", "/validbucket", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.BucketDeleteTags);
+        CreateRequest("DELETE", "/validbucket", new() { ["website"] = "" }).RequestType.Should().Be(S3RequestType.BucketDeleteWebsite);
+        CreateRequest("DELETE", "/validbucket").RequestType.Should().Be(S3RequestType.BucketDelete);
 
-        CreateRequest("DELETE", "/b/k", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.ObjectDeleteAcl);
-        CreateRequest("DELETE", "/b/k", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.ObjectDeleteTags);
-        CreateRequest("DELETE", "/b/k", new() { ["uploadId"] = "u1" }).RequestType.Should().Be(S3RequestType.ObjectAbortMultipartUpload);
-        CreateRequest("DELETE", "/b/k").RequestType.Should().Be(S3RequestType.ObjectDelete);
+        CreateRequest("DELETE", "/validbucket/k", new() { ["acl"] = "" }).RequestType.Should().Be(S3RequestType.ObjectDeleteAcl);
+        CreateRequest("DELETE", "/validbucket/k", new() { ["tagging"] = "" }).RequestType.Should().Be(S3RequestType.ObjectDeleteTags);
+        CreateRequest("DELETE", "/validbucket/k", new() { ["uploadId"] = "u1" }).RequestType.Should().Be(S3RequestType.ObjectAbortMultipartUpload);
+        CreateRequest("DELETE", "/validbucket/k").RequestType.Should().Be(S3RequestType.ObjectDelete);
     }
 
     [TestMethod]
@@ -450,18 +506,18 @@ public class S3RequestTests
         settings.BaseDomains.Add("s3.example.com");
         var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
-            ["host"] = new[] { ".s3.example.com" }
+            ["host"] = new[] { "validbucket.s3.example.com" }
         };
 
         var reqHead = CreateRequest("HEAD", "/mykey", headers: headers, settings: settings);
-        reqHead.Bucket.Should().Be(string.Empty);
+        reqHead.Bucket.Should().Be("validbucket");
         reqHead.Key.Should().Be("mykey");
-        reqHead.RequestType.Should().Be(S3RequestType.Unknown);
+        reqHead.RequestType.Should().Be(S3RequestType.ObjectExists);
 
         var reqGet = CreateRequest("GET", "/mykey", headers: headers, settings: settings);
-        reqGet.Bucket.Should().Be(string.Empty);
+        reqGet.Bucket.Should().Be("validbucket");
         reqGet.Key.Should().Be("mykey");
-        reqGet.RequestType.Should().Be(S3RequestType.Unknown);
+        reqGet.RequestType.Should().Be(S3RequestType.ObjectRead);
     }
 
     [TestMethod]
@@ -526,3 +582,6 @@ public class S3RequestTests
     #endregion
 
 }
+
+
+

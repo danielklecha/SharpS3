@@ -45,6 +45,7 @@ When an S3 server returns an HTTP error status code, it includes an XML payload 
 | `NoSuchKey` | 404 | The specified key does not exist. |
 | `BucketAlreadyExists` | 409 | The requested bucket name is not available. |
 | `BucketNotEmpty` | 409 | The bucket you tried to delete is not empty. |
-| `AccessDenied` | 403 | Access denied by ACL or signature mismatch. |
+| `AccessDenied` | 403 | Access denied by ACL, unsigned `x-amz-*` headers, or a missing signature. |
+| `InvalidAccessKeyId` | 403 | The access key is not known to the server. |
 | `InvalidPart` | 400 | One or more of the specified parts was not found or has an invalid ETag. |
 | `EntityTooLarge` | 400 | The proposed upload exceeds maximum allowed size. |

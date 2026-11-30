@@ -6,7 +6,9 @@ namespace SharpS3.Models
     using System.Security.Cryptography;
 
     /// <summary>
-    /// Helper methods for ETag normalization and formatting.
+    /// Helper methods for ETag normalization, MD5 computation, and multipart composition.
+    /// ETags are opaque to clients; these helpers implement the conventional S3 MD5 formats
+    /// used for unencrypted single-part and multipart uploads.
     /// </summary>
     internal static class ETagHelper
     {
@@ -44,20 +46,29 @@ namespace SharpS3.Models
         }
 
         /// <summary>
-        /// Computes the composite ETag for a completed multipart upload according to the Amazon S3 specification:
-        /// MD5(part1_md5_bytes || part2_md5_bytes || ... || partN_md5_bytes) + "-" + partCount.
+        /// Computes the conventional quoted MD5 ETag for a single-part upload.
+        /// </summary>
+        public static string ComputeETag(byte[] data)
+        {
+            if (data == null) throw new ArgumentNullException(nameof(data));
+            using var md5 = MD5.Create();
+            return "\"" + BitConverter.ToString(md5.ComputeHash(data)).Replace("-", "").ToLowerInvariant() + "\"";
+        }
+
+        /// <summary>
+        /// Computes MD5(part1_md5_bytes || ... || partN_md5_bytes) + "-" + partCount.
         /// </summary>
         public static string ComputeMultipartETag(IEnumerable<byte[]> partDigests)
         {
+            if (partDigests == null) throw new ArgumentNullException(nameof(partDigests));
             var list = partDigests as IList<byte[]> ?? partDigests.ToList();
             byte[] concatenated = new byte[list.Count * 16];
             for (int i = 0; i < list.Count; i++)
             {
-                byte[] d = list[i];
-                if (d != null && d.Length == 16)
-                {
-                    Buffer.BlockCopy(d, 0, concatenated, i * 16, 16);
-                }
+                byte[] digest = list[i];
+                if (digest == null || digest.Length != 16)
+                    throw new ArgumentException("Every multipart digest must contain exactly 16 bytes.", nameof(partDigests));
+                Buffer.BlockCopy(digest, 0, concatenated, i * 16, 16);
             }
 
             using var md5 = MD5.Create();
@@ -67,6 +78,7 @@ namespace SharpS3.Models
 
         /// <summary>
         /// Parses a hex-encoded MD5 string into 16 raw bytes.
+        /// Returns an empty array for malformed input.
         /// </summary>
         public static byte[] HexToBytes(string? hex)
         {
@@ -74,19 +86,13 @@ namespace SharpS3.Models
             hex = hex!.Trim().Trim('"');
             if (hex.Length != 32) return Array.Empty<byte>();
 
-            try
+            byte[] bytes = new byte[16];
+            for (int i = 0; i < bytes.Length; i++)
             {
-                byte[] bytes = new byte[16];
-                for (int i = 0; i < 16; i++)
-                {
-                    bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
-                }
-                return bytes;
+                if (!byte.TryParse(hex.Substring(i * 2, 2), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out bytes[i]))
+                    return Array.Empty<byte>();
             }
-            catch
-            {
-                return Array.Empty<byte>();
-            }
+            return bytes;
         }
     }
 }
