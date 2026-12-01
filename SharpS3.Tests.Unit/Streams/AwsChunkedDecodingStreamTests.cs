@@ -438,7 +438,7 @@ public partial class AwsChunkedDecodingStreamTests
     }
 
     [TestMethod]
-    public async Task AwsChunkedStream_ReadLineAsync_BareLineFeed_BreaksCorrectly()
+    public async Task AwsChunkedStream_ReadLineAsync_BareLineFeed_IsRejected()
     {
         // Line 307: ReadLineAsync encounters '\n' without preceding '\r'
         string raw = "5\nHello\n0\n\n";
@@ -446,12 +446,9 @@ public partial class AwsChunkedDecodingStreamTests
         using var chunkedStream = new AwsChunkedDecodingStream(memoryStream);
 
         byte[] buf = new byte[10];
-        int read = await chunkedStream.ReadAsync(buf, 0, 10);
-        read.Should().Be(5);
-        Encoding.UTF8.GetString(buf, 0, 5).Should().Be("Hello");
-
-        int readEof = await chunkedStream.ReadAsync(buf, 0, 10);
-        readEof.Should().Be(0);
+        Func<Task> read = async () => await chunkedStream.ReadAsync(buf, 0, 10);
+        await read.Should().ThrowAsync<InvalidDataException>()
+            .WithMessage("*CRLF*");
     }
 
     [TestMethod]
@@ -463,31 +460,28 @@ public partial class AwsChunkedDecodingStreamTests
     }
 
     [TestMethod]
-    public async Task AwsChunkedStream_ReadLineAsync_CarriageReturnAtEndOfStream_HandledCorrectly()
+    public async Task AwsChunkedStream_ReadLineAsync_CarriageReturnAtEndOfStream_IsRejected()
     {
         // Line 302: next <= 0 branch when '\r' is immediately followed by EOF
         var ms = new MemoryStream(Encoding.ASCII.GetBytes("5\r"));
         using var chunkedStream = new AwsChunkedDecodingStream(ms);
 
         byte[] buf = new byte[10];
-        int read = await chunkedStream.ReadAsync(buf, 0, 10);
-        read.Should().Be(0);
+        Func<Task> read = async () => await chunkedStream.ReadAsync(buf, 0, 10);
+        await read.Should().ThrowAsync<EndOfStreamException>();
     }
 
     [TestMethod]
-    public async Task AwsChunkedStream_ConsumeCrLfAsync_EofImmediatelyAfterChunkData_HandledCorrectly()
+    public async Task AwsChunkedStream_ConsumeCrLfAsync_EofImmediatelyAfterChunkData_IsRejected()
     {
         // Line 319: n <= 0 branch when inner stream reaches EOF right after chunk payload without trailing CRLF
         var ms = new MemoryStream(Encoding.ASCII.GetBytes("5\r\nHello"));
         using var chunkedStream = new AwsChunkedDecodingStream(ms);
 
         byte[] buf = new byte[10];
-        int read = await chunkedStream.ReadAsync(buf, 0, 10);
-        read.Should().Be(5);
-        Encoding.UTF8.GetString(buf, 0, 5).Should().Be("Hello");
-
-        int readEof = await chunkedStream.ReadAsync(buf, 0, 10);
-        readEof.Should().Be(0);
+        Func<Task> read = async () => await chunkedStream.ReadAsync(buf, 0, 10);
+        (await read.Should().ThrowAsync<EndOfStreamException>())
+            .WithMessage("*after chunk data*");
     }
 
     [TestMethod]
@@ -540,7 +534,7 @@ public partial class AwsChunkedDecodingStreamTests
         byte[] buf = new byte[10];
         var act = () => chunkedStream.ReadAsync(buf, 0, buf.Length);
         var ex = await act.Should().ThrowAsync<InvalidDataException>();
-        ex.WithMessage("*Header line exceeds maximum length of 4 characters.*");
+        ex.WithMessage("*CRLF*");
     }
 
     [TestMethod]

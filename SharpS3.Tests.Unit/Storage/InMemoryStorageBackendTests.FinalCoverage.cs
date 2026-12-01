@@ -440,6 +440,11 @@ public partial class InMemoryStorageBackendTests
                 }
             }
         };
+        // Maintain accounting for direct state manipulation in tests
+        backend.GetType().GetField("_Context", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(backend)!
+            .GetType().GetField("_StoredBytes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(backend.GetType().GetField("_Context", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(backend)!, 3L);
 
         var versions = await backend.ListObjectVersionsService!.ListObjectVersionsAsync(bucket);
         versions.Versions.Should().ContainSingle(version => version.VersionId == "newest" && version.IsLatest == true);

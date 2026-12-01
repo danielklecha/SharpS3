@@ -240,12 +240,12 @@ public partial class SharpS3ClientTests
         // 9. Object Tags
         string objTagsXml = "<Tagging><TagSet><Tag><Key>tag1</Key><Value>val1</Value></Tag></TagSet></Tagging>";
         mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(objTagsXml, Encoding.UTF8, "application/xml") };
-        var oTags = await client.GetObjectTagsAsync("b1", "k1");
+        var oTags = await client.GetObjectTagsAsync("b1", "k1", null);
         oTags.Tags.Tags.Should().ContainSingle(t => t.Key == "tag1");
 
         mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK);
-        await client.SetObjectTagsAsync("b1", "k1", oTags);
-        await client.DeleteObjectTagsAsync("b1", "k1");
+        await client.SetObjectTagsAsync("b1", "k1", null, oTags);
+        await client.DeleteObjectTagsAsync("b1", "k1", null);
     }
 
     [TestMethod]

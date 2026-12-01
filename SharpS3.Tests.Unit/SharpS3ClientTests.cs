@@ -258,15 +258,15 @@ public partial class SharpS3ClientTests
             new Tag("department", "finance")
         }));
 
-        await _Client.SetObjectTagsAsync(bucket, key, tagging);
+        await _Client.SetObjectTagsAsync(bucket, key, null, tagging);
 
-        var retrieved = await _Client.GetObjectTagsAsync(bucket, key);
+        var retrieved = await _Client.GetObjectTagsAsync(bucket, key, null);
         retrieved.Tags.Should().NotBeNull();
         retrieved.Tags!.Tags.Count.Should().Be(2);
         retrieved.Tags.Tags.Should().Contain(t => t.Key == "tier" && t.Value == "gold");
 
-        await _Client.DeleteObjectTagsAsync(bucket, key);
-        var afterDelete = await _Client.GetObjectTagsAsync(bucket, key);
+        await _Client.DeleteObjectTagsAsync(bucket, key, null);
+        var afterDelete = await _Client.GetObjectTagsAsync(bucket, key, null);
         (afterDelete.Tags == null || afterDelete.Tags.Tags.Count == 0).Should().BeTrue();
     }
 

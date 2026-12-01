@@ -70,6 +70,10 @@
       href: SetObjectTags.md
     - name: Delete-Object-Tags
       href: DeleteObjectTags.md
+    - name: Get-Object-Acl
+      href: GetObjectAcl.md
+    - name: Set-Object-Acl
+      href: SetObjectAcl.md
     - name: Upload-File
       href: UploadFile.md
     - name: Download-File

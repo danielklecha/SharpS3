@@ -256,8 +256,8 @@ public partial class AwsChunkedDecodingStreamTests
         using var chunkedStream = new AwsChunkedDecodingStream(ms);
 
         byte[] buf = new byte[5];
-        chunkedStream.Read(buf, 0, 5).Should().Be(5);
-        Encoding.UTF8.GetString(buf).Should().Be("Hello");
+        Action read = () => chunkedStream.Read(buf, 0, 5);
+        read.Should().Throw<InvalidDataException>().WithMessage("*CRLF*");
     }
 
     [TestMethod]
@@ -269,8 +269,8 @@ public partial class AwsChunkedDecodingStreamTests
         using var chunkedStream = new AwsChunkedDecodingStream(ms);
 
         byte[] buf = new byte[5];
-        chunkedStream.Read(buf, 0, 5).Should().Be(5);
-        Encoding.UTF8.GetString(buf).Should().Be("chunk");
+        Action read = () => chunkedStream.Read(buf, 0, 5);
+        read.Should().Throw<InvalidDataException>().WithMessage("*CRLF*");
 
         // \r followed by non-\n exceeding MaxLineLength
         string longRaw = new string('A', 8192) + "\rX";
@@ -304,19 +304,20 @@ public partial class AwsChunkedDecodingStreamTests
         using var chunkedStream = new AwsChunkedDecodingStream(ms);
 
         byte[] buf = new byte[10];
-        chunkedStream.Read(buf, 0, buf.Length).Should().Be(0);
+        Action unsignedRead = () => chunkedStream.Read(buf, 0, buf.Length);
+        unsignedRead.Should().Throw<EndOfStreamException>();
 
         Span<byte> span = new byte[10];
         using var ms2 = new MemoryStream(Array.Empty<byte>());
         using var chunkedStream2 = new AwsChunkedDecodingStream(ms2);
-        chunkedStream2.Read(span).Should().Be(0);
+        Action unsignedSpanRead = () => chunkedStream2.Read(new byte[10].AsSpan());
+        unsignedSpanRead.Should().Throw<EndOfStreamException>();
 
         var serverSigner = new AwsChunkSigner("20261114", "us-east-1", "s3", _SigningKey, SeedSignature);
         using var ms3 = new MemoryStream(Array.Empty<byte>());
         using var chunkedStream3 = new AwsChunkedDecodingStream(ms3, serverSigner);
         Action actMissingFinalChunk = () => chunkedStream3.Read(buf, 0, buf.Length);
-        actMissingFinalChunk.Should().Throw<S3Exception>()
-            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+        actMissingFinalChunk.Should().Throw<EndOfStreamException>();
     }
 
     [TestMethod]
@@ -331,16 +332,16 @@ public partial class AwsChunkedDecodingStreamTests
         int r1 = chunkedStream.Read(buf, 0, 10);
         r1.Should().Be(5);
 
-        // Next read encounters inner read <= 0
-        int r2 = chunkedStream.Read(buf, 0, 10);
-        r2.Should().Be(0);
+        Action secondRead = () => chunkedStream.Read(buf, 0, 10);
+        secondRead.Should().Throw<EndOfStreamException>();
 
         // Repeat with Span
         using var ms2 = new MemoryStream(Encoding.UTF8.GetBytes(raw));
         using var chunkedStream2 = new AwsChunkedDecodingStream(ms2);
         Span<byte> span = new byte[10];
         chunkedStream2.Read(span).Should().Be(5);
-        chunkedStream2.Read(span).Should().Be(0);
+        Action secondSpanRead = () => chunkedStream2.Read(new byte[10].AsSpan());
+        secondSpanRead.Should().Throw<EndOfStreamException>();
     }
 
     [TestMethod]
@@ -357,16 +358,16 @@ public partial class AwsChunkedDecodingStreamTests
         using var emptyMs = new MemoryStream(Array.Empty<byte>());
         using var chunkedEmpty = new AwsChunkedDecodingStream(emptyMs);
         Memory<byte> mem = new byte[10];
-        int rEmpty = await chunkedEmpty.ReadAsync(mem);
-        rEmpty.Should().Be(0);
+        Func<Task> emptyReadAsync = async () => await chunkedEmpty.ReadAsync(mem);
+        await emptyReadAsync.Should().ThrowAsync<EndOfStreamException>();
 
         // Premature EOF in unbuffered async read
         using var shortMs = new MemoryStream(Encoding.UTF8.GetBytes("14\r\nHello"));
         using var chunkedShort = new AwsChunkedDecodingStream(shortMs);
         int r1 = await chunkedShort.ReadAsync(mem);
         r1.Should().Be(5);
-        int r2 = await chunkedShort.ReadAsync(mem);
-        r2.Should().Be(0);
+        Func<Task> shortRead = async () => await chunkedShort.ReadAsync(mem);
+        await shortRead.Should().ThrowAsync<EndOfStreamException>();
     }
 
     #endregion
@@ -880,8 +881,8 @@ public partial class AwsChunkedDecodingStreamTests
         using var ms = new MemoryStream(data);
         using var stream = new AwsChunkedDecodingStream(ms);
         byte[] buf = new byte[10];
-        int read = stream.Read(buf, 0, buf.Length);
-        read.Should().Be(0);
+        Action read = () => stream.Read(buf, 0, buf.Length);
+        read.Should().Throw<EndOfStreamException>();
     }
 
     [TestMethod]
@@ -1604,8 +1605,8 @@ public partial class AwsChunkedDecodingStreamTests
             r1.Should().Be(8186);
 
             byte[] bufSmall = new byte[100];
-            int rEof = await stream.ReadAsync(bufSmall, 0, bufSmall.Length);
-            rEof.Should().Be(0);
+            Func<Task> eof = async () => await stream.ReadAsync(bufSmall, 0, bufSmall.Length);
+            await eof.Should().ThrowAsync<EndOfStreamException>();
         }
 
         // 2. Sync byte[] EOF
@@ -1618,8 +1619,8 @@ public partial class AwsChunkedDecodingStreamTests
             r1.Should().Be(8186);
 
             byte[] bufSmall = new byte[100];
-            int rEof = stream.Read(bufSmall, 0, bufSmall.Length);
-            rEof.Should().Be(0);
+            Action eof = () => stream.Read(bufSmall, 0, bufSmall.Length);
+            eof.Should().Throw<EndOfStreamException>();
         }
 
 #if NETCOREAPP || NETSTANDARD2_1_OR_GREATER
@@ -1633,8 +1634,8 @@ public partial class AwsChunkedDecodingStreamTests
             r1.Should().Be(8186);
 
             byte[] bufSmall = new byte[100];
-            int rEof = stream.Read(bufSmall.AsSpan());
-            rEof.Should().Be(0);
+            Action eof = () => stream.Read(bufSmall.AsSpan());
+            eof.Should().Throw<EndOfStreamException>();
         }
 
         // 4. Async Memory EOF
@@ -1647,8 +1648,8 @@ public partial class AwsChunkedDecodingStreamTests
             r1.Should().Be(8186);
 
             byte[] bufSmall = new byte[100];
-            int rEof = await stream.ReadAsync(bufSmall.AsMemory());
-            rEof.Should().Be(0);
+            Func<Task> eof = async () => await stream.ReadAsync(bufSmall.AsMemory());
+            await eof.Should().ThrowAsync<EndOfStreamException>();
         }
 #endif
     }
@@ -1748,22 +1749,21 @@ public partial class AwsChunkedDecodingStreamTests
         // 2. Unbuffered mode where ReadLineAsync returns empty (empty stream)
         using var streamEmpty = new AwsChunkedDecodingStream(new MemoryStream(Array.Empty<byte>()));
         byte[] buf = new byte[10];
-        int read0 = await streamEmpty.ReadAsync(buf, 0, buf.Length);
-        read0.Should().Be(0);
+        Func<Task> emptyRead = async () => await streamEmpty.ReadAsync(buf, 0, buf.Length);
+        await emptyRead.Should().ThrowAsync<EndOfStreamException>();
 
         // 3. Unbuffered mode where inner stream has chunk size > 0 but inner stream ends before completing chunk
         var badChunkInner = new MemoryStream(Encoding.ASCII.GetBytes("5\r\nab")); // declared 5, gave 2 then EOF
         using var streamBadChunk = new AwsChunkedDecodingStream(badChunkInner);
         int readBad = await streamBadChunk.ReadAsync(buf, 0, buf.Length);
         readBad.Should().Be(2);
-        int readBadEof = await streamBadChunk.ReadAsync(buf, 0, buf.Length);
-        readBadEof.Should().Be(0);
+        Func<Task> badEof = async () => await streamBadChunk.ReadAsync(buf, 0, buf.Length);
+        await badEof.Should().ThrowAsync<EndOfStreamException>();
 
         // 4. Signed streams must include the final chunk.
         using var streamBufferedEmpty = new AwsChunkedDecodingStream(new MemoryStream(Array.Empty<byte>()), signer);
         Func<Task> actMissingFinalChunk = async () => await streamBufferedEmpty.ReadAsync(buf, 0, buf.Length);
-        (await actMissingFinalChunk.Should().ThrowAsync<S3Exception>())
-            .Which.Error!.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+        await actMissingFinalChunk.Should().ThrowAsync<EndOfStreamException>();
 
         // 5. Chunk size exceeding in-memory buffer limit
         var hugeChunkHeader = Encoding.ASCII.GetBytes("80000000;chunk-signature=abc\r\n");
@@ -1778,8 +1778,8 @@ public partial class AwsChunkedDecodingStreamTests
         // 6. ReadLineAsync with \r followed by non-\n
         var rWithoutN = new MemoryStream(Encoding.ASCII.GetBytes("5;foo\rX\n12345\r\n0\r\n\r\n"));
         using var streamRWithoutN = new AwsChunkedDecodingStream(rWithoutN);
-        int readR = await streamRWithoutN.ReadAsync(buf, 0, 5);
-        readR.Should().Be(5);
+        Func<Task> readR = async () => await streamRWithoutN.ReadAsync(buf, 0, 5);
+        await readR.Should().ThrowAsync<InvalidDataException>().WithMessage("*CRLF*");
 
         // 6b. ReadLineAsync with \r followed by non-\n exceeding MaxLineLength
         var rWithoutNExceeded = new MemoryStream(Encoding.ASCII.GetBytes("1234\rX"));
@@ -1789,7 +1789,7 @@ public partial class AwsChunkedDecodingStreamTests
         };
         var actRExceeded = () => streamRExceeded.ReadAsync(buf, 0, 5);
         var exRExceeded = await actRExceeded.Should().ThrowAsync<InvalidDataException>();
-        exRExceeded.WithMessage("*exceeds maximum length of 4 characters.*");
+        exRExceeded.WithMessage("*CRLF*");
     }
 
     #endregion

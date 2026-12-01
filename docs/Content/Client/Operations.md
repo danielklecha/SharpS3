@@ -44,12 +44,20 @@ The `ISharpS3Client` interface exposes the following strongly-typed S3 operation
 | Delete-Object-Version | `DeleteObjectVersionAsync` | [ObjectVersions.md](ObjectVersions.md) |
 | Delete-Objects | `DeleteObjectsAsync` | [DeleteObjects.md](DeleteObjects.md) |
 | Copy-Object | `CopyObjectAsync` | [CopyObject.md](CopyObject.md) |
+| Copy-Object-Version | `CopyObjectAsync` (with `sourceVersionId`) | [CopyObject.md](CopyObject.md#copy-a-specific-object-version) |
 | List-Objects-V2 | `ListObjectsV2Async` | [ListObjectsV2.md](ListObjectsV2.md) |
 | List-Object-Versions | `ListObjectVersionsAsync` | [ObjectVersions.md](ObjectVersions.md) |
 | List-All-Objects | `ListAllObjectsAsync` | [ListAllObjects.md](ListAllObjects.md) |
 | Get-Object-Tags | `GetObjectTagsAsync` | [GetObjectTags.md](GetObjectTags.md) |
+| Get-Object-Tags-Version | `GetObjectTagsAsync` (with `versionId`) | Version-specific overload accepts `versionId`. |
 | Set-Object-Tags | `SetObjectTagsAsync` | [SetObjectTags.md](SetObjectTags.md) |
+| Set-Object-Tags-Version | `SetObjectTagsAsync` (with `versionId`) | Version-specific overload accepts `versionId`. |
 | Delete-Object-Tags | `DeleteObjectTagsAsync` | [DeleteObjectTags.md](DeleteObjectTags.md) |
+| Delete-Object-Tags-Version | `DeleteObjectTagsAsync` (with `versionId`) | Version-specific overload accepts `versionId`. |
+| Get-Object-Acl | `GetObjectAclAsync` | [GetObjectAcl.md](GetObjectAcl.md) |
+| Get-Object-Acl-Version | `GetObjectAclAsync` (with `versionId`) | Version-specific overload accepts `versionId`. |
+| Set-Object-Acl | `SetObjectAclAsync` | [SetObjectAcl.md](SetObjectAcl.md) |
+| Set-Object-Acl-Version | `SetObjectAclAsync` (with `versionId`) | Version-specific overload accepts `versionId`. |
 | Get/Set-Legal-Hold | `GetObjectLegalHoldAsync`, `SetObjectLegalHoldAsync` | Version-specific overloads accept `versionId`. |
 | Get/Set-Retention | `GetObjectRetentionAsync`, `SetObjectRetentionAsync` | Version-specific overloads accept `versionId`. |
 

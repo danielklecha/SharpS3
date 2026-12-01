@@ -57,40 +57,45 @@ internal sealed class InMemoryProviderContext
     internal long? MaxTotalBytes { get; set; }
 
     /// <summary>
-    /// Bytes currently held by stored object versions and pending multipart parts.
+    /// Current total payload bytes across all object versions and pending multipart parts.
+    /// Updated atomically alongside each mutation so capacity checks are O(1).
     /// </summary>
-    internal long CalculateStoredBytes()
-    {
-        long total = 0;
-        foreach (var bucket in _Buckets.Values)
-        {
-            foreach (var stored in bucket.Values)
-            {
-                lock (stored.SyncRoot)
-                {
-                    foreach (var version in stored.Versions)
-                        total += version.Data?.LongLength ?? 0;
-                }
-            }
-        }
-
-        foreach (var upload in _Uploads.Values)
-        {
-            foreach (var part in upload.Parts.Values)
-                total += part.Data.LongLength;
-        }
-
-        return total;
-    }
+    internal long _StoredBytes;
 
     /// <summary>
     /// Rejects a positive storage-size delta that would push stored data beyond <see cref="MaxTotalBytes"/>.
-    /// Call while holding the mutation lock and subtract bytes replaced or removed by the same operation.
+    /// Call while holding the mutation lock and pass the net change in payload bytes.
     /// </summary>
-    internal void EnsureCapacity(long additionalBytes)
+    internal void EnsureCapacity(long netDeltaBytes)
     {
-        if (MaxTotalBytes is long limit && additionalBytes > 0 && CalculateStoredBytes() + additionalBytes > limit)
+        if (MaxTotalBytes is long limit && netDeltaBytes > 0 && _StoredBytes + netDeltaBytes > limit)
             throw new S3Exception(new Error(ErrorCode.ServiceUnavailable, "The in-memory storage capacity would be exceeded."));
+    }
+
+    /// <summary>
+    /// Adds payload bytes to the running counter. Call while holding the mutation lock.
+    /// </summary>
+    internal void AddStoredBytes(long bytes)
+    {
+        if (bytes > 0)
+            _StoredBytes += bytes;
+    }
+
+    /// <summary>
+    /// Removes payload bytes from the running counter. Call while holding the mutation lock.
+    /// </summary>
+    internal void RemoveStoredBytes(long bytes)
+    {
+        if (bytes > 0)
+            _StoredBytes -= bytes;
+    }
+
+    internal void ApplyStoredBytesDelta(long netDeltaBytes)
+    {
+        if (netDeltaBytes > 0)
+            AddStoredBytes(netDeltaBytes);
+        else if (netDeltaBytes < 0)
+            RemoveStoredBytes(-netDeltaBytes);
     }
 
     internal async Task<byte[]> ReadStreamBytesAsync(Stream data, long contentLength, CancellationToken cancellationToken)

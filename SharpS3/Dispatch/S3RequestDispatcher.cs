@@ -192,6 +192,15 @@ public partial class S3RequestDispatcher
                 }
             }
 
+            var objectResources = new List<(string Bucket, string Key)>();
+            bool stagesObjectCommit = req.RequestType == S3RequestType.ObjectWrite ||
+                req.RequestType == S3RequestType.ObjectCompleteMultipartUpload;
+            if (!stagesObjectCommit && !string.IsNullOrEmpty(req.Bucket) && !string.IsNullOrEmpty(req.Key))
+                objectResources.Add((req.Bucket!, req.Key!));
+            if (!string.IsNullOrEmpty(req.CopySourceBucket) && !string.IsNullOrEmpty(req.CopySourceKey))
+                objectResources.Add((req.CopySourceBucket!, req.CopySourceKey!));
+            using IDisposable objectLease = await _KeyLocks.AcquireManyAsync(objectResources, cancellationToken).ConfigureAwait(false);
+
             await AuthorizeAsync(req, cancellationToken).ConfigureAwait(false);
 
             if (_Settings.EnableSignatures)

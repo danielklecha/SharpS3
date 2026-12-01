@@ -8,6 +8,7 @@ using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SharpS3.Exceptions;
 using SharpS3.Models;
+using SharpS3.Serialization;
 using SharpS3.Storage;
 using SharpS3.Storage.MemoryStorage;
 using SharpS3.Storage.FileStorage;
@@ -340,6 +341,54 @@ public partial class FileSystemStorageBackendTests
         {
             payload.Dispose();
         }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FileSystemStorageBackend_IncompleteCommit_RecoversOneGeneration(bool committed)
+    {
+        await _Backend.CreateBucketService!.CreateBucketAsync("recovery-bucket", null);
+        await _Backend.PutObjectService!.PutObjectAsync(
+            "recovery-bucket",
+            "object.bin",
+            new MemoryStream(Encoding.UTF8.GetBytes("old-data")),
+            8,
+            "text/old");
+
+        string objectPath = _Backend.GetObjectPath("recovery-bucket", "object.bin");
+        string metadataPath = objectPath + ".s3meta.xml";
+        string dataBackupPath = Path.Combine(_uploadsDir, Guid.NewGuid().ToString("N") + ".object.bak");
+        string metadataBackupPath = Path.Combine(_uploadsDir, Guid.NewGuid().ToString("N") + ".metadata.bak");
+        string commitPath = Path.Combine(_uploadsDir, Guid.NewGuid().ToString("N") + ".s3commit");
+        File.Copy(objectPath, dataBackupPath);
+        File.Copy(metadataPath, metadataBackupPath);
+        File.WriteAllText(objectPath, "new-data");
+        File.WriteAllText(metadataPath, SerializationHelper.SerializeXml(new FileMetadata
+        {
+            ContentType = "text/new",
+            ETag = "\"new-etag\"",
+            LastModified = DateTime.UtcNow
+        }, false));
+        File.WriteAllLines(commitPath, new[]
+        {
+            committed ? "committed" : "prepared",
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFullPath(objectPath))),
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFullPath(metadataPath))),
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFullPath(dataBackupPath))),
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFullPath(metadataBackupPath))),
+            "1",
+            "1"
+        });
+
+        var recovered = new FileSystemStorageBackend(_TempDir, _uploadsDir);
+        using var payload = await recovered.GetObjectService!.GetObjectAsync("recovery-bucket", "object.bin");
+        using var reader = new StreamReader(payload.Stream);
+        (await reader.ReadToEndAsync()).Should().Be(committed ? "new-data" : "old-data");
+        payload.ContentType.Should().Be(committed ? "text/new" : "text/old");
+        File.Exists(commitPath).Should().BeFalse();
+        File.Exists(dataBackupPath).Should().BeFalse();
+        File.Exists(metadataBackupPath).Should().BeFalse();
     }
 
     [TestMethod]

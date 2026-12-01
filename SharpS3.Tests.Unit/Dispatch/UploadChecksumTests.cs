@@ -493,6 +493,91 @@ public class UploadChecksumTests
         }
     }
 
+    [TestMethod]
+    public void Stream_CanSeek_IsFalse()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, Stream.Null)!;
+        checksum.CanSeek.Should().BeFalse();
+    }
+
+    [TestMethod]
+    public void Stream_CanWrite_IsFalse()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, Stream.Null)!;
+        checksum.CanWrite.Should().BeFalse();
+    }
+
+    [TestMethod]
+    public void Stream_Length_ThrowsNotSupported()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, Stream.Null)!;
+        var act = () => _ = checksum.Length;
+        act.Should().Throw<NotSupportedException>();
+    }
+
+    [TestMethod]
+    public void Stream_Position_ThrowsNotSupported()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, Stream.Null)!;
+        var actGet = () => _ = checksum.Position;
+        actGet.Should().Throw<NotSupportedException>();
+        var actSet = () => checksum.Position = 0;
+        actSet.Should().Throw<NotSupportedException>();
+    }
+
+    [TestMethod]
+    public void Stream_Flush_DoesNotThrow()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, new MemoryStream())!;
+        checksum.Invoking(c => c.Flush()).Should().NotThrow();
+    }
+
+    [TestMethod]
+    public void Stream_Seek_ThrowsNotSupported()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, Stream.Null)!;
+        var act = () => checksum.Seek(0, SeekOrigin.Begin);
+        act.Should().Throw<NotSupportedException>();
+    }
+
+    [TestMethod]
+    public void Stream_SetLength_ThrowsNotSupported()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, Stream.Null)!;
+        var act = () => checksum.SetLength(0);
+        act.Should().Throw<NotSupportedException>();
+    }
+
+    [TestMethod]
+    public void Stream_Write_ThrowsNotSupported()
+    {
+        var req = Request("PUT", "/bucket/key", Array.Empty<byte>(), new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { Convert.ToBase64String(SHA256.HashData(Array.Empty<byte>())) } });
+        var checksum = UploadChecksum.Create(req, Stream.Null)!;
+        var act = () => checksum.Write(new byte[] { 1 }, 0, 1);
+        act.Should().Throw<NotSupportedException>();
+    }
+
+    [TestMethod]
+    public void Stream_ReadAsync_Passthrough()
+    {
+        byte[] data = new byte[] { 1, 2, 3 };
+        string expected = Convert.ToBase64String(SHA256.HashData(data));
+        var req = Request("PUT", "/bucket/key", data, new Dictionary<string, string[]> { ["x-amz-checksum-sha256"] = new[] { expected } });
+        var checksum = UploadChecksum.Create(req, new MemoryStream(data))!;
+        var buffer = new byte[3];
+        var read = checksum.ReadAsync(buffer, 0, 3).GetAwaiter().GetResult();
+        read.Should().Be(3);
+        checksum.Verify();
+        checksum.Value.Should().Be(expected);
+    }
+
     private static S3Request Request(string method, string path, byte[] body, Dictionary<string, string[]> headers, bool contentLength = true)
     {
         if (contentLength)

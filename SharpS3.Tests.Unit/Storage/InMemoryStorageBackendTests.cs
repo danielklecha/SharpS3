@@ -1282,6 +1282,7 @@ public partial class InMemoryStorageBackendTests
                 LastModified = DateTime.UtcNow
             };
         }
+        upload.StoredBytes = sharedBuffer.LongLength * 2100;
 
         var hugeCompletion = new CompleteMultipartUpload
         {

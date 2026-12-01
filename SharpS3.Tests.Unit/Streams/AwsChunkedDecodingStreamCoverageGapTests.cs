@@ -33,28 +33,29 @@ public class AwsChunkedDecodingStreamCoverageGapTests
     }
 
     [TestMethod]
-    public async Task EmptyInput_NoSignerReturnsEof_AndSignerReportsMissingFinalChunk()
+    public async Task EmptyInput_IsRejectedForSignedAndUnsignedStreams()
     {
         byte[] buffer = new byte[1];
         using var syncInner = new MemoryStream();
         using var syncStream = new AwsChunkedDecodingStream(syncInner);
-        syncStream.Read(buffer, 0, buffer.Length).Should().Be(0);
+        Action unsignedSyncRead = () => syncStream.Read(buffer, 0, buffer.Length);
+        unsignedSyncRead.Should().Throw<EndOfStreamException>();
 
         using var asyncInner = new MemoryStream();
         using var asyncStream = new AwsChunkedDecodingStream(asyncInner);
-        (await asyncStream.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None)).Should().Be(0);
+        Func<Task> unsignedAsyncRead = async () =>
+            await asyncStream.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None);
+        await unsignedAsyncRead.Should().ThrowAsync<EndOfStreamException>();
 
         using var signedSyncInner = new MemoryStream();
         using var signedSyncStream = new AwsChunkedDecodingStream(signedSyncInner, CreateSigner());
         Action syncRead = () => signedSyncStream.Read(buffer, 0, buffer.Length);
-        syncRead.Should().Throw<S3Exception>()
-            .Which.Error.Code.Should().Be(ErrorCode.SignatureDoesNotMatch);
+        syncRead.Should().Throw<EndOfStreamException>();
 
         using var signedAsyncInner = new MemoryStream();
         using var signedAsyncStream = new AwsChunkedDecodingStream(signedAsyncInner, CreateSigner());
         Func<Task> asyncRead = async () => await signedAsyncStream.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None);
-        await asyncRead.Should().ThrowAsync<S3Exception>()
-            .Where(ex => ex.Error.Code == ErrorCode.SignatureDoesNotMatch);
+        await asyncRead.Should().ThrowAsync<EndOfStreamException>();
     }
 
     [TestMethod]

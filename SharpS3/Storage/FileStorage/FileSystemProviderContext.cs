@@ -19,6 +19,7 @@ using SharpS3.Streams;
 
 internal sealed class FileSystemProviderContext
 {
+    private const string CommitExtension = ".s3commit";
     // Striped locks are shared by all backend instances.
     private const int LockStripes = 128;
     private static readonly SemaphoreSlim[] _PathLocks = Enumerable.Range(0, LockStripes).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
@@ -173,6 +174,7 @@ internal sealed class FileSystemProviderContext
         Directory.CreateDirectory(_UploadsDirectory);
         ValidateDirectoryComponents(_RootDirectory);
         ValidateDirectoryComponents(_UploadsDirectory);
+        RecoverIncompleteCommits();
         VerifyAtomicReplacement();
         IsCaseInsensitive = ProbeCaseInsensitivity();
     }
@@ -496,40 +498,52 @@ internal sealed class FileSystemProviderContext
     internal async Task CommitObjectAsync(string tempPath, string objectPath, FileMetadata metadata, CancellationToken cancellationToken)
     {
         string dataBackupPath = Path.Combine(UploadsDirectory, Guid.NewGuid().ToString("N") + ".object.bak");
+        string metadataPath = GetMetaPath(objectPath);
+        string metadataBackupPath = Path.Combine(UploadsDirectory, Guid.NewGuid().ToString("N") + ".metadata.bak");
+        string tempMetadataPath = Path.Combine(UploadsDirectory, Guid.NewGuid().ToString("N") + ".metadata.tmp");
+        string commitPath = Path.Combine(UploadsDirectory, Guid.NewGuid().ToString("N") + CommitExtension);
         var pathLock = GetObjectLock(objectPath);
         bool pathAcquired = false;
-        bool committed = false;
-        bool objectExisted = false;
-        bool preserveBackups = false;
+        bool transactionCommitted = false;
+        ObjectCommitRecord? commit = null;
         try
         {
             await pathLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             pathAcquired = true;
 
-            objectExisted = File.Exists(objectPath);
-            if (objectExisted)
-                File.Replace(tempPath, objectPath, dataBackupPath);
-            else
-                FileSystemStorageBackend.AtomicReplaceFile(tempPath, objectPath);
-            committed = true;
-            WriteMetaCore(objectPath, metadata);
+            File.WriteAllText(tempMetadataPath, SerializationHelper.SerializeXml(metadata, false));
+            commit = new ObjectCommitRecord(
+                objectPath,
+                metadataPath,
+                dataBackupPath,
+                metadataBackupPath,
+                File.Exists(objectPath),
+                File.Exists(metadataPath));
+            WriteCommitRecord(commitPath, commit.Value, committed: false);
+
+            ReplaceTransactionFile(tempPath, objectPath, dataBackupPath, commit.Value.ObjectExisted);
+            ReplaceTransactionFile(tempMetadataPath, metadataPath, metadataBackupPath, commit.Value.MetadataExisted);
+            WriteCommitRecord(commitPath, commit.Value, committed: true);
+            transactionCommitted = true;
+
+            DeleteFileIfExists(dataBackupPath);
+            DeleteFileIfExists(metadataBackupPath);
+            File.Delete(commitPath);
         }
         catch (Exception commitException)
         {
-            if (committed)
+            if (commit.HasValue && !transactionCommitted)
             {
                 try
                 {
-                    if (objectExisted)
-                        FileSystemStorageBackend.AtomicReplaceFile(dataBackupPath, objectPath);
-                    else
-                        File.Delete(objectPath);
+                    RecoverPreparedCommit(commit.Value);
+                    if (File.Exists(commitPath))
+                        File.Delete(commitPath);
                 }
                 catch (Exception rollbackException)
                 {
-                    preserveBackups = true;
                     throw new AggregateException(
-                        $"Object commit and rollback failed; data backup, if present, is {dataBackupPath}.",
+                        $"Object commit and rollback failed; transaction record is {commitPath}.",
                         commitException, rollbackException);
                 }
             }
@@ -540,9 +554,182 @@ internal sealed class FileSystemProviderContext
             if (pathAcquired)
                 pathLock.Release();
             DeleteFileIfExists(tempPath);
-            if (!preserveBackups)
-                DeleteFileIfExists(dataBackupPath);
+            DeleteFileIfExists(tempMetadataPath);
         }
+    }
+
+    private static void ReplaceTransactionFile(
+        string source,
+        string destination,
+        string backup,
+        bool destinationExisted)
+    {
+        FileSystemPathResolver.ThrowIfReparsePoint(destination);
+        if (destinationExisted)
+            File.Replace(source, destination, backup);
+        else
+            FileSystemStorageBackend.AtomicReplaceFile(source, destination);
+    }
+
+    private void RecoverIncompleteCommits()
+    {
+        foreach (string commitPath in Directory.EnumerateFiles(_UploadsDirectory, "*" + CommitExtension, SearchOption.TopDirectoryOnly))
+        {
+            ObjectCommitRecord record = ReadCommitRecord(commitPath);
+            SemaphoreSlim pathLock = GetObjectLock(record.ObjectPath);
+            pathLock.Wait();
+            try
+            {
+                if (!File.Exists(commitPath))
+                    continue;
+                record = ReadCommitRecord(commitPath);
+                if (record.Committed)
+                {
+                    if (!File.Exists(record.ObjectPath) || !File.Exists(record.MetadataPath))
+                        throw new IOException($"Committed object transaction '{commitPath}' is incomplete.");
+                    DeleteFileIfExists(record.DataBackupPath);
+                    DeleteFileIfExists(record.MetadataBackupPath);
+                }
+                else
+                {
+                    RecoverPreparedCommit(record);
+                }
+                File.Delete(commitPath);
+            }
+            finally
+            {
+                pathLock.Release();
+            }
+        }
+    }
+
+    private static void RecoverPreparedCommit(ObjectCommitRecord record)
+    {
+        RestoreTransactionFile(record.ObjectPath, record.DataBackupPath, record.ObjectExisted);
+        RestoreTransactionFile(record.MetadataPath, record.MetadataBackupPath, record.MetadataExisted);
+    }
+
+    private static void RestoreTransactionFile(string destination, string backup, bool existed)
+    {
+        if (existed)
+        {
+            if (File.Exists(backup))
+                FileSystemStorageBackend.AtomicReplaceFile(backup, destination);
+        }
+        else if (File.Exists(destination))
+        {
+            File.Delete(destination);
+        }
+    }
+
+    private static void WriteCommitRecord(string commitPath, ObjectCommitRecord record, bool committed)
+    {
+        string tempPath = commitPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            string[] lines =
+            {
+                committed ? "committed" : "prepared",
+                EncodeCommitPath(record.ObjectPath),
+                EncodeCommitPath(record.MetadataPath),
+                EncodeCommitPath(record.DataBackupPath),
+                EncodeCommitPath(record.MetadataBackupPath),
+                record.ObjectExisted ? "1" : "0",
+                record.MetadataExisted ? "1" : "0"
+            };
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096,
+                       FileOptions.WriteThrough))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            {
+                foreach (string line in lines)
+                    writer.WriteLine(line);
+            }
+            FileSystemStorageBackend.AtomicReplaceFile(tempPath, commitPath);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+    }
+
+    private ObjectCommitRecord ReadCommitRecord(string commitPath)
+    {
+        string[] lines = File.ReadAllLines(commitPath);
+        if (lines.Length != 7 ||
+            (lines[0] != "prepared" && lines[0] != "committed") ||
+            (lines[5] != "0" && lines[5] != "1") ||
+            (lines[6] != "0" && lines[6] != "1"))
+            throw new IOException($"Object transaction record '{commitPath}' is invalid.");
+
+        var record = new ObjectCommitRecord(
+            DecodeCommitPath(lines[1]),
+            DecodeCommitPath(lines[2]),
+            DecodeCommitPath(lines[3]),
+            DecodeCommitPath(lines[4]),
+            lines[5] == "1",
+            lines[6] == "1",
+            lines[0] == "committed");
+        ValidateCommitRecordPaths(record);
+        return record;
+    }
+
+    private void ValidateCommitRecordPaths(ObjectCommitRecord record)
+    {
+        if (!IsSameOrDescendant(record.ObjectPath, _RootDirectory, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(record.ObjectPath, _RootDirectory, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(record.MetadataPath, record.ObjectPath + ".s3meta.xml", StringComparison.OrdinalIgnoreCase) ||
+            !IsSameOrDescendant(record.DataBackupPath, _UploadsDirectory, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(record.DataBackupPath, _UploadsDirectory, StringComparison.OrdinalIgnoreCase) ||
+            !record.DataBackupPath.EndsWith(".object.bak", StringComparison.OrdinalIgnoreCase) ||
+            !IsSameOrDescendant(record.MetadataBackupPath, _UploadsDirectory, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(record.MetadataBackupPath, _UploadsDirectory, StringComparison.OrdinalIgnoreCase) ||
+            !record.MetadataBackupPath.EndsWith(".metadata.bak", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Object transaction record contains paths outside the configured storage directories.");
+    }
+
+    private static string EncodeCommitPath(string path) =>
+        Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFullPath(path)));
+
+    private static string DecodeCommitPath(string encoded)
+    {
+        try
+        {
+            return Path.GetFullPath(Encoding.UTF8.GetString(Convert.FromBase64String(encoded)));
+        }
+        catch (Exception ex) when (ex is FormatException or ArgumentException or IOException or NotSupportedException)
+        {
+            throw new IOException("Object transaction record contains an invalid path.", ex);
+        }
+    }
+
+    private readonly struct ObjectCommitRecord
+    {
+        public ObjectCommitRecord(
+            string objectPath,
+            string metadataPath,
+            string dataBackupPath,
+            string metadataBackupPath,
+            bool objectExisted,
+            bool metadataExisted,
+            bool committed = false)
+        {
+            ObjectPath = objectPath;
+            MetadataPath = metadataPath;
+            DataBackupPath = dataBackupPath;
+            MetadataBackupPath = metadataBackupPath;
+            ObjectExisted = objectExisted;
+            MetadataExisted = metadataExisted;
+            Committed = committed;
+        }
+
+        public string ObjectPath { get; }
+        public string MetadataPath { get; }
+        public string DataBackupPath { get; }
+        public string MetadataBackupPath { get; }
+        public bool ObjectExisted { get; }
+        public bool MetadataExisted { get; }
+        public bool Committed { get; }
     }
 
     private void WriteMetaCore(string objectPath, FileMetadata meta)

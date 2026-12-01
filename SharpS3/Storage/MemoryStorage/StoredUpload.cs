@@ -41,5 +41,11 @@ internal class StoredUpload
     /// Gets the collection of uploaded parts indexed by part number.
     /// </summary>
     public ConcurrentDictionary<int, StoredPart> Parts { get; } = new();
+
+    /// <summary>
+    /// Total payload bytes of all parts in this upload.
+    /// Maintained alongside part mutations so completion/abort accounting is O(1).
+    /// </summary>
+    public long StoredBytes;
 }
 

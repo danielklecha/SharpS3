@@ -43,7 +43,7 @@ matrix describes built-in backend support:
 | Core bucket/object operations, ranges, multipart uploads | Supported | Supported | See the operation list above for the implemented subset. The filesystem backend cannot store a key below an existing object (`a/b` with `a`) or keys differing only by case on case-insensitive filesystems; such writes are rejected. |
 | ACLs, tags, website/logging | Supported | Supported | New buckets and objects are private to their creator. |
 | Object Lock, legal hold and fixed retention | Supported with limitations | Not implemented | The in-memory backend protects versions and supports bucket defaults. Governance bypass and event holds are rejected. The filesystem backend rejects Object Lock; legacy sidecar values were never enforced. |
-| Bucket/object versioning and version listing | Supported | Not implemented | The filesystem backend rejects versioning operations. |
+| Bucket/object versioning and version listing | Supported | Not implemented | The filesystem backend rejects enabling versioning and using non-null version IDs; version listings contain only unversioned objects with the `null` version ID. |
 | SSE-S3, SSE-KMS and SSE-C | Not implemented | Not implemented | SSE headers return `NotImplemented`; non-default `SharpS3Settings.Sse` options fail fast. |
 | Object restore and `SelectObjectContent` | Not implemented | Not implemented | |
 | Bucket policies, lifecycle, bucket-level CORS configuration, replication and event notifications | Not implemented | Not implemented | Requests for these sub-resources return `NotImplemented` (or reach `DefaultRequestHandler`). Global CORS response headers are available, but are not bucket CORS configuration. |

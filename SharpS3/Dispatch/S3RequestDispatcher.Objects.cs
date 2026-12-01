@@ -175,11 +175,7 @@ public partial class S3RequestDispatcher
         contentLength = preparedPut.ContentLength;
 
         var (putHold, putRetention) = ParseObjectLockHeaders(req);
-        // The key lock is never held while reading from the client: conditional bodies are always staged first and
-        // unstaged unconditional bodies skip the lock (last writer wins).
-        using IDisposable? putKeyLock = preparedPut.IsStaged
-            ? await _KeyLocks.AcquireAsync(req.Bucket!, req.Key!, cancellationToken).ConfigureAwait(false)
-            : null;
+        using IDisposable putKeyLock = await _KeyLocks.AcquireAsync(req.Bucket!, req.Key!, cancellationToken).ConfigureAwait(false);
         if (conditionalPut)
             await EvaluateWritePreconditionsAsync(req, cancellationToken).ConfigureAwait(false);
         string putEtag;
@@ -269,7 +265,6 @@ public partial class S3RequestDispatcher
         }
 
         var (copyHold, copyRetention) = ParseObjectLockHeaders(req);
-        using var copyKeyLock = await _KeyLocks.AcquireAsync(req.Bucket!, req.Key!, cancellationToken).ConfigureAwait(false);
         var copyResult = (copyHold != null || copyRetention != null)
             ? await RequireObjectLock().CopyLockedObjectAsync(
                 req.CopySourceBucket!, req.CopySourceKey!, req.Bucket!, req.Key!, copyMetadata,
@@ -306,8 +301,7 @@ public partial class S3RequestDispatcher
     {
         if (string.IsNullOrEmpty(req.Bucket) || string.IsNullOrEmpty(req.Key))
             throw new S3Exception(new Error(ErrorCode.NoSuchKey));
-        using (await _KeyLocks.AcquireAsync(req.Bucket!, req.Key!, cancellationToken).ConfigureAwait(false))
-            await RequireStorageService(_Backend.DeleteObjectService, nameof(IS3StorageBackend.DeleteObjectService)).DeleteObjectAsync(req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false);
+        await RequireStorageService(_Backend.DeleteObjectService, nameof(IS3StorageBackend.DeleteObjectService)).DeleteObjectAsync(req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false);
         return CreateEmptyResponse(204);
     }
 

@@ -132,19 +132,19 @@ public partial class SharpS3ClientTests
         await ShouldThrowAsync<ArgumentNullException>(() => client.GetObjectTagsAsync("b", "   "));
 
         // SetObjectTagsAsync
-        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync(null!, "key", dummyTags));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("", "key", dummyTags));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("b", null!, dummyTags));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("b", "", dummyTags));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("b", "key", null!));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync(null!, "key", null, dummyTags));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("", "key", null, dummyTags));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("b", null!, null, dummyTags));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("b", "", null, dummyTags));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectTagsAsync("b", "key", null, null!));
 
         // DeleteObjectTagsAsync
-        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync(null!, "key"));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("", "key"));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("   ", "key"));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("b", null!));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("b", ""));
-        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("b", "   "));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync(null!, "key", null));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("", "key", null));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("   ", "key", null));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("b", null!, null));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("b", "", null));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.DeleteObjectTagsAsync("b", "   ", null));
 
         // UploadPartAsync (Stream overload null content)
         await ShouldThrowAsync<ArgumentNullException>(() => client.UploadPartAsync("b", "k", "upload-1", 1, (Stream)null!, 0));

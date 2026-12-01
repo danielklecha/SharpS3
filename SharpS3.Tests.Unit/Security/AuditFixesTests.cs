@@ -7,9 +7,11 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using SharpS3.Auth;
 using SharpS3.Dispatch;
 using SharpS3.Models;
 using SharpS3.Protocol;
@@ -237,6 +239,70 @@ public class AuditFixesTests
         HttpResponseMessage[] results = await Task.WhenAll(attempts);
         results.Count(r => r.StatusCode == HttpStatusCode.OK).Should().Be(1);
         results.Count(r => r.StatusCode == HttpStatusCode.PreconditionFailed).Should().Be(15);
+    }
+
+    [TestMethod]
+    public async Task ObjectAuthorizationAndRead_AreSerializedWithOverwrite()
+    {
+        await SeedAsync(content: "public");
+        await _backend.SetObjectAclService!.SetObjectAclAsync(
+            "bucket",
+            "key.txt",
+            new AccessControlPolicy(
+                new Owner(OwnerKey, OwnerKey),
+                new AccessControlList(new List<Grant>
+                {
+                    new Grant(new Grantee { ID = OtherKey, DisplayName = OtherKey }, PermissionEnum.Read)
+                })));
+
+        var authorizer = new BlockingAuthorizer(new S3AclAuthorizer(_backend));
+        var dispatcher = new S3RequestDispatcher(_backend, _settings, authorizer);
+        var get = new S3Request(
+            "GET",
+            "/bucket/key.txt",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null,
+            _settings)
+        {
+            AccessKey = OtherKey
+        };
+        TestAuth.Authenticate(get);
+
+        Task<S3ServerResponse> readTask = dispatcher.DispatchAsync(get);
+        await authorizer.AuthorizationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var put = new S3Request(
+            "PUT",
+            "/bucket/key.txt",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                ["content-length"] = new[] { "7" }
+            },
+            new MemoryStream(Encoding.UTF8.GetBytes("private")),
+            _settings)
+        {
+            AccessKey = OwnerKey
+        };
+        TestAuth.Authenticate(put);
+        Task<S3ServerResponse> putTask = dispatcher.DispatchAsync(put);
+
+        await Task.Delay(50);
+        putTask.IsCompleted.Should().BeFalse("the overwrite must not cross object authorization");
+        authorizer.AuthorizationReleased.TrySetResult(true);
+        using (var read = await readTask)
+        {
+            using var reader = new StreamReader(read.BodyStream!);
+            (await reader.ReadToEndAsync()).Should().Be("public");
+        }
+        using (await putTask)
+        {
+        }
+
+        using var client = Client();
+        using var latest = await client.GetObjectAsync("bucket", "key.txt");
+        (await latest.ReadAsStringAsync()).Should().Be("private");
     }
 
     [TestMethod]
@@ -723,5 +789,36 @@ public class AuditFixesTests
         }
 
         return await client.SendSignedRawAsync(request);
+    }
+
+    private sealed class BlockingAuthorizer : IS3Authorizer
+    {
+        private readonly IS3Authorizer _Inner;
+
+        public BlockingAuthorizer(IS3Authorizer inner) => _Inner = inner;
+
+        public TaskCompletionSource<bool> AuthorizationEntered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> AuthorizationReleased { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task AuthorizeAsync(
+            S3Request request,
+            S3Principal principal,
+            CancellationToken cancellationToken = default)
+        {
+            await _Inner.AuthorizeAsync(request, principal, cancellationToken).ConfigureAwait(false);
+            if (request.HttpMethod == "GET" && !AuthorizationEntered.Task.IsCompleted)
+            {
+                AuthorizationEntered.TrySetResult(true);
+                await AuthorizationReleased.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public Task<bool> IsBucketOwnerAsync(
+            string bucket,
+            S3Principal principal,
+            CancellationToken cancellationToken = default) =>
+            _Inner.IsBucketOwnerAsync(bucket, principal, cancellationToken);
     }
 }

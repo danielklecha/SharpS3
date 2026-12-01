@@ -124,8 +124,19 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
             long replacedBytes = upload.Parts.TryGetValue(partNumber, out StoredPart? previous)
                 ? previous.Data.LongLength
                 : 0;
-            _Context.EnsureCapacity(bytes.LongLength - replacedBytes);
+            long netDelta = bytes.LongLength - replacedBytes;
+            _Context.EnsureCapacity(netDelta);
             upload.Parts[partNumber] = part;
+            if (netDelta > 0)
+            {
+                _Context.AddStoredBytes(netDelta);
+                upload.StoredBytes += netDelta;
+            }
+            else if (netDelta < 0)
+            {
+                _Context.RemoveStoredBytes(-netDelta);
+                upload.StoredBytes += netDelta; // netDelta is negative
+            }
         }
         var result = new Part { PartNumber = partNumber, ETag = etag, Size = bytes.Length, LastModified = part.LastModified };
         MultipartChecksumService.SetPartChecksum(result, checksum);
@@ -263,9 +274,13 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
                 long replacedBytes = destVersion.VersionId == "null"
                     ? destObj.Versions.Where(entry => entry.VersionId == "null").Sum(entry => entry.Data?.LongLength ?? 0)
                     : 0;
-                long uploadBytes = upload.Parts.Values.Sum(part => part.Data.LongLength);
-                _Context.EnsureCapacity(completeData.LongLength - replacedBytes - uploadBytes);
+                long netDelta = completeData.LongLength - replacedBytes - upload.StoredBytes;
+                _Context.EnsureCapacity(netDelta);
                 InMemoryObjectVersions.Add(destObj, destVersion);
+                if (netDelta > 0)
+                    _Context.AddStoredBytes(netDelta);
+                else if (netDelta < 0)
+                    _Context.RemoveStoredBytes(-netDelta);
             }
             _Context._Uploads.TryRemove(uploadId, out _);
         }
@@ -293,6 +308,8 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
                 !string.Equals(upload.Bucket, bucket, StringComparison.Ordinal) ||
                 !string.Equals(upload.Key, key, StringComparison.Ordinal))
                 throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
+            if (upload.StoredBytes > 0)
+                _Context.RemoveStoredBytes(upload.StoredBytes);
             _Context._Uploads.TryRemove(uploadId, out _);
         }
         return Task.CompletedTask;
@@ -400,8 +417,19 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
             long replacedBytes = upload.Parts.TryGetValue(partNumber, out StoredPart? previous)
                 ? previous.Data.LongLength
                 : 0;
-            _Context.EnsureCapacity(partBytes.LongLength - replacedBytes);
+            long netDelta = partBytes.LongLength - replacedBytes;
+            _Context.EnsureCapacity(netDelta);
             upload.Parts[partNumber] = part;
+            if (netDelta > 0)
+            {
+                _Context.AddStoredBytes(netDelta);
+                upload.StoredBytes += netDelta;
+            }
+            else if (netDelta < 0)
+            {
+                _Context.RemoveStoredBytes(-netDelta);
+                upload.StoredBytes += netDelta; // netDelta is negative
+            }
         }
 
         var result = new CopyPartResult(etag, part.LastModified);

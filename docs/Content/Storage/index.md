@@ -115,7 +115,7 @@ Optional backend services are exposed through `ObjectLock`, `ObjectRestore`, `Ch
 `ListingLimits`; a null service means that service is unavailable. `StorageCapabilities` describes
 cross-cutting guarantees such as versioning. The in-memory backend provides versioning, Object Lock,
 and verified PUT and multipart checksum storage. The filesystem backend provides PUT and multipart
-checksum storage. Server-side encryption and restore are not supported by the built-in backends.
+checksum storage. Server-side encryption is unsupported. Object restore is unavailable in the in-memory and filesystem backends, but custom and callback backends can expose `ObjectRestore`.
 Upload verification in the dispatcher is separate from durable checksum storage.
 
 `CallbackStorageBackend` exposes each operation only when its callback is configured and rejects missing

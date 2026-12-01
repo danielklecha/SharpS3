@@ -23,6 +23,147 @@ public partial class SharpS3ClientTests
         delete.Should().Throw<ArgumentNullException>();
         Func<Task> list = () => client.ListObjectVersionsAsync("");
         await list.Should().ThrowAsync<ArgumentNullException>();
+
+        // New version-specific overloads should also reject empty versionId
+        Action getAcl = () => client.GetObjectAclAsync("bucket", "key", "");
+        Action setAcl = () => client.SetObjectAclAsync("bucket", "key", "", new AccessControlPolicy());
+        Action getTags = () => client.GetObjectTagsAsync("bucket", "key", "");
+        Action setTags = () => client.SetObjectTagsAsync("bucket", "key", "", new Tagging(new TagSet()));
+        Action deleteTags = () => client.DeleteObjectTagsAsync("bucket", "key", "");
+        getAcl.Should().Throw<ArgumentNullException>();
+        setAcl.Should().Throw<ArgumentNullException>();
+        getTags.Should().Throw<ArgumentNullException>();
+        setTags.Should().Throw<ArgumentNullException>();
+        deleteTags.Should().Throw<ArgumentNullException>();
+    }
+
+    [TestMethod]
+    public async Task CopyObjectAsync_WithSourceVersionId_SendsVersionInCopySourceHeader()
+    {
+        var (client, mock) = CreateMockClient();
+        string copyXml = "<CopyObjectResult><ETag>\"copy-etag\"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>";
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(copyXml, Encoding.UTF8, "application/xml") };
+
+        await client.CopyObjectAsync("src-bucket", "src-key", "dst-bucket", "dst-key", "version-123");
+
+        mock.LastRequest!.Headers.GetValues("x-amz-copy-source").Should().ContainSingle()
+            .Which.Should().Be("/src-bucket/src-key?versionId=version-123");
+    }
+
+    [TestMethod]
+    public async Task CopyObjectAsync_WithSourceVersionId_SpecialCharacters_AreEscaped()
+    {
+        var (client, mock) = CreateMockClient();
+        string copyXml = "<CopyObjectResult><ETag>\"copy-etag\"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>";
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(copyXml, Encoding.UTF8, "application/xml") };
+
+        // Version ID with special characters that need escaping
+        await client.CopyObjectAsync("src-bucket", "src-key", "dst-bucket", "dst-key", "ver/sion+id");
+
+        mock.LastRequest!.Headers.GetValues("x-amz-copy-source").Should().ContainSingle()
+            .Which.Should().Be("/src-bucket/src-key?versionId=ver%2Fsion%2Bid");
+    }
+
+    [TestMethod]
+    public async Task CopyObjectAsync_WithoutSourceVersionId_DoesNotAddVersionQuery()
+    {
+        var (client, mock) = CreateMockClient();
+        string copyXml = "<CopyObjectResult><ETag>\"copy-etag\"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>";
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(copyXml, Encoding.UTF8, "application/xml") };
+
+        await client.CopyObjectAsync("src-bucket", "src-key", "dst-bucket", "dst-key", null);
+
+        mock.LastRequest!.Headers.GetValues("x-amz-copy-source").Should().ContainSingle()
+            .Which.Should().Be("/src-bucket/src-key");
+    }
+
+    [TestMethod]
+    public async Task GetObjectAclAsync_WithVersionId_AddsVersionQueryParam()
+    {
+        var (client, mock) = CreateMockClient();
+        string aclXml = "<AccessControlPolicy><Owner><ID>owner</ID></Owner><AccessControlList><Grant><Grantee><ID>owner</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>";
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(aclXml, Encoding.UTF8, "application/xml") };
+
+        await client.GetObjectAclAsync("bucket", "key", "version-123");
+
+        // Query string for empty value is "?acl&versionId=version-123" (no "=" for empty value)
+        mock.LastRequest!.RequestUri!.Query.Should().Contain("acl").And.Contain("versionId=version-123");
+    }
+
+    [TestMethod]
+    public async Task SetObjectAclAsync_WithVersionId_AddsVersionQueryParam()
+    {
+        var (client, mock) = CreateMockClient();
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK);
+
+        await client.SetObjectAclAsync("bucket", "key", "version-123", new AccessControlPolicy());
+
+        mock.LastRequest!.RequestUri!.Query.Should().Contain("acl").And.Contain("versionId=version-123");
+        mock.LastRequest.Method.Should().Be(HttpMethod.Put);
+    }
+
+    [TestMethod]
+    public async Task GetObjectTagsAsync_WithVersionId_AddsVersionQueryParam()
+    {
+        var (client, mock) = CreateMockClient();
+        string tagsXml = "<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>";
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(tagsXml, Encoding.UTF8, "application/xml") };
+
+        await client.GetObjectTagsAsync("bucket", "key", "version-123");
+
+        mock.LastRequest!.RequestUri!.Query.Should().Contain("tagging").And.Contain("versionId=version-123");
+    }
+
+    [TestMethod]
+    public async Task SetObjectTagsAsync_WithVersionId_AddsVersionQueryParam()
+    {
+        var (client, mock) = CreateMockClient();
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK);
+
+        await client.SetObjectTagsAsync("bucket", "key", "version-123", new Tagging(new TagSet()));
+
+        mock.LastRequest!.RequestUri!.Query.Should().Contain("tagging").And.Contain("versionId=version-123");
+        mock.LastRequest.Method.Should().Be(HttpMethod.Put);
+    }
+
+    [TestMethod]
+    public async Task DeleteObjectTagsAsync_WithVersionId_AddsVersionQueryParam()
+    {
+        var (client, mock) = CreateMockClient();
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK);
+
+        await client.DeleteObjectTagsAsync("bucket", "key", "version-123");
+
+        mock.LastRequest!.RequestUri!.Query.Should().Contain("tagging").And.Contain("versionId=version-123");
+        mock.LastRequest.Method.Should().Be(HttpMethod.Delete);
+    }
+
+    [TestMethod]
+    public async Task VersionSpecificOverloads_UnversionedCalls_DoNotAddVersionQuery()
+    {
+        var (client, mock) = CreateMockClient();
+
+        string aclXml = "<AccessControlPolicy><Owner><ID>owner</ID></Owner><AccessControlList /></AccessControlPolicy>";
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(aclXml, Encoding.UTF8, "application/xml") };
+        await client.GetObjectAclAsync("bucket", "key", null);
+        mock.LastRequest!.RequestUri!.Query.Should().NotContain("versionId");
+
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK);
+        await client.SetObjectAclAsync("bucket", "key", null, new AccessControlPolicy());
+        mock.LastRequest!.RequestUri!.Query.Should().NotContain("versionId");
+
+        string tagsXml = "<Tagging><TagSet /></Tagging>";
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(tagsXml, Encoding.UTF8, "application/xml") };
+        await client.GetObjectTagsAsync("bucket", "key", null);
+        mock.LastRequest!.RequestUri!.Query.Should().NotContain("versionId");
+
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK);
+        await client.SetObjectTagsAsync("bucket", "key", null, new Tagging(new TagSet()));
+        mock.LastRequest!.RequestUri!.Query.Should().NotContain("versionId");
+
+        mock.Handler = req => new HttpResponseMessage(HttpStatusCode.OK);
+        await client.DeleteObjectTagsAsync("bucket", "key", null);
+        mock.LastRequest!.RequestUri!.Query.Should().NotContain("versionId");
     }
 
     [TestMethod]

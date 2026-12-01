@@ -171,7 +171,7 @@ public partial class S3RequestDispatcher
                 throw new S3Exception(new Error(ErrorCode.InvalidArgument, "Invalid multipart object size."));
             objectSize = parsedSize;
         }
-        using var completeKeyLock = await _KeyLocks.AcquireAsync(req.Bucket!, req.Key!, cancellationToken).ConfigureAwait(false);
+        using IDisposable completeKeyLock = await _KeyLocks.AcquireAsync(req.Bucket!, req.Key!, cancellationToken).ConfigureAwait(false);
         var completeResult = SupportsMultipartChecksums
             ? await RequireMultipartChecksums().CompleteChecksumMultipartUploadAsync(req.Bucket!, req.Key!, req.UploadId!, completeRequest, expectedChecksum, completeType, objectSize, cancellationToken).ConfigureAwait(false)
             : await RequireStorageService(_Backend.CompleteMultipartUploadService, nameof(IS3StorageBackend.CompleteMultipartUploadService)).CompleteMultipartUploadAsync(req.Bucket!, req.Key!, req.UploadId!, completeRequest, cancellationToken).ConfigureAwait(false);

@@ -45,3 +45,59 @@ if (page.Versions.Count > 0)
 
 For subsequent pages, pass the response's `NextKeyMarker` and `NextVersionIdMarker` as `keyMarker` and
 `versionIdMarker` to `ListObjectVersionsAsync`. The filesystem backend does not support object versioning.
+
+## Version-Specific Copy Operations
+
+When bucket versioning is enabled, you can copy a specific version of an object using the `sourceVersionId` parameter on `CopyObjectAsync`:
+
+```csharp
+// Copy a specific version (e.g., the second version)
+var versions = await client.ListObjectVersionsAsync(bucket, prefix: key);
+string versionToCopy = versions.Versions[1].VersionId;
+
+CopyObjectResult result = await client.CopyObjectAsync(
+    sourceBucket: bucket,
+    sourceKey: key,
+    destinationBucket: bucket,
+    destinationKey: "document-copy.txt",
+    sourceVersionId: versionToCopy);
+```
+
+## Version-Specific ACL Operations
+
+You can get or set the ACL for a specific object version by providing the `versionId` parameter:
+
+```csharp
+// Get ACL for a specific version
+AccessControlPolicy acl = await client.GetObjectAclAsync(bucket, key, versionId);
+
+// Set ACL for a specific version
+var newAcl = new AccessControlPolicy
+{
+    Owner = new Owner("owner-id", "Owner Name"),
+    Acl = new AccessControlList
+    {
+        Grants = new List<Grant>
+        {
+            new Grant { Grantee = new Grantee { ID = "owner-id", GranteeType = "CanonicalUser" }, Permission = PermissionEnum.FullControl }
+        }
+    }
+};
+await client.SetObjectAclAsync(bucket, key, versionId, newAcl);
+```
+
+## Version-Specific Tag Operations
+
+You can get, set, or delete tags for a specific object version by providing the `versionId` parameter:
+
+```csharp
+// Get tags for a specific version
+Tagging tags = await client.GetObjectTagsAsync(bucket, key, versionId);
+
+// Set tags for a specific version
+var newTags = new Tagging(new TagSet(new List<Tag> { new Tag("version", "v1") }));
+await client.SetObjectTagsAsync(bucket, key, versionId, newTags);
+
+// Delete tags for a specific version
+await client.DeleteObjectTagsAsync(bucket, key, versionId);
+```

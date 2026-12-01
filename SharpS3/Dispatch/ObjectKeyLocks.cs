@@ -1,6 +1,7 @@
 namespace SharpS3.Dispatch;
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,20 +14,52 @@ internal sealed class ObjectKeyLocks
 {
     private readonly SemaphoreSlim[] _Stripes = Enumerable.Range(0, 256).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
-    public async Task<IDisposable> AcquireAsync(string bucket, string key, CancellationToken cancellationToken)
+    public Task<IDisposable> AcquireAsync(string bucket, string key, CancellationToken cancellationToken) =>
+        AcquireManyAsync([(bucket, key)], cancellationToken);
+
+    public async Task<IDisposable> AcquireManyAsync(
+        IReadOnlyCollection<(string Bucket, string Key)> resources,
+        CancellationToken cancellationToken)
     {
-        uint hash = (uint)StringComparer.Ordinal.GetHashCode(bucket + "\n" + key);
-        SemaphoreSlim stripe = _Stripes[hash % (uint)_Stripes.Length];
-        await stripe.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return new Releaser(stripe);
+        SemaphoreSlim[] stripes = resources
+            .Where(resource => !string.IsNullOrEmpty(resource.Bucket) && !string.IsNullOrEmpty(resource.Key))
+            .Select(resource => (uint)StringComparer.Ordinal.GetHashCode(resource.Bucket + "\n" + resource.Key))
+            .Select(hash => _Stripes[hash % (uint)_Stripes.Length])
+            .Distinct()
+            .OrderBy(GetStripeIndex)
+            .ToArray();
+        var acquired = new List<SemaphoreSlim>(stripes.Length);
+        try
+        {
+            foreach (SemaphoreSlim stripe in stripes)
+            {
+                await stripe.WaitAsync(cancellationToken).ConfigureAwait(false);
+                acquired.Add(stripe);
+            }
+            return new Releaser(acquired);
+        }
+        catch
+        {
+            for (int i = acquired.Count - 1; i >= 0; i--)
+                acquired[i].Release();
+            throw;
+        }
     }
+
+    private int GetStripeIndex(SemaphoreSlim stripe) => Array.IndexOf(_Stripes, stripe);
 
     private sealed class Releaser : IDisposable
     {
-        private SemaphoreSlim? _Stripe;
+        private SemaphoreSlim[]? _Stripes;
 
-        public Releaser(SemaphoreSlim stripe) => _Stripe = stripe;
+        public Releaser(IReadOnlyCollection<SemaphoreSlim> stripes) => _Stripes = stripes.ToArray();
 
-        public void Dispose() => Interlocked.Exchange(ref _Stripe, null)?.Release();
+        public void Dispose()
+        {
+            SemaphoreSlim[]? stripes = Interlocked.Exchange(ref _Stripes, null);
+            if (stripes == null) return;
+            for (int i = stripes.Length - 1; i >= 0; i--)
+                stripes[i].Release();
+        }
     }
 }

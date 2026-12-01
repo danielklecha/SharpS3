@@ -200,6 +200,8 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
         byte[] bytes = await _Context.ReadStreamBytesAsync(data, contentLength, cancellationToken).ConfigureAwait(false);
         string etag = ETagHelper.ComputeETag(bytes);
         string versionId;
+        long newBytes = bytes.LongLength;
+        long replacedBytes = 0;
         lock (_Context._BucketLifecycleLock)
         {
             if (!ReferenceEquals(_Context.GetBucket(bucket), b))
@@ -221,11 +223,12 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
             var o = b.GetOrAdd(key, _ => new StoredObject());
             lock (o.SyncRoot)
             {
-                long replacedBytes = version.VersionId == "null"
+                replacedBytes = version.VersionId == "null"
                     ? o.Versions.Where(entry => entry.VersionId == "null").Sum(entry => entry.Data?.LongLength ?? 0)
                     : 0;
-                _Context.EnsureCapacity(bytes.LongLength - replacedBytes);
+                _Context.EnsureCapacity(newBytes - replacedBytes);
                 InMemoryObjectVersions.Add(o, version);
+                _Context.ApplyStoredBytesDelta(newBytes - replacedBytes);
             }
         }
 
@@ -264,17 +267,32 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
                     if (index < 0)
                         return new Deleted(key, versionId);
                     EnsureVersionCanBeDeleted(o.Versions[index]);
+                    long removedBytes = o.Versions[index].Data?.LongLength ?? 0;
                     bool wasDeleteMarker = o.Versions[index].IsDeleteMarker;
                     o.Versions.RemoveAt(index);
+                    if (removedBytes > 0)
+                        _Context.RemoveStoredBytes(removedBytes);
                     if (o.Versions.Count == 0)
                         b.TryRemove(key, out _);
                     return new Deleted(key, versionId, wasDeleteMarker, wasDeleteMarker ? versionId : null!);
                 }
                 if (!versioningEnabled && !versioningSuspended)
                 {
+                    // Non-versioned bucket: remove the null version if present
+                    long removedBytes = 0;
+                    var nullVersion = o.Versions.FirstOrDefault(v => v.VersionId == "null");
+                    if (nullVersion != null)
+                    {
+                        removedBytes = nullVersion.Data?.LongLength ?? 0;
+                        o.Versions.Remove(nullVersion);
+                    }
+                    if (removedBytes > 0)
+                        _Context.RemoveStoredBytes(removedBytes);
                     b.TryRemove(key, out _);
                     return new Deleted(key);
                 }
+                // Versioned or suspended: add a delete marker replacing the null version
+                long replacedBytes = o.Versions.Where(v => v.VersionId == "null").Sum(v => v.Data?.LongLength ?? 0);
                 string markerVersionId = versioningEnabled ? Guid.NewGuid().ToString("N") : "null";
                 InMemoryObjectVersions.Add(o, new ObjectVersionEntry
                 {
@@ -286,6 +304,8 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
                     ContentType = Constants.ContentTypeOctetStream,
                     Metadata = null
                 });
+                if (replacedBytes > 0)
+                    _Context.RemoveStoredBytes(replacedBytes);
                 return new Deleted(key, deleteMarker: true, deleteMarkerVersionId: markerVersionId);
             }
         }
@@ -418,6 +438,8 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
         };
 
         Tagging? destTags = destVersion.Tags != null ? SerializationHelper.CopyObject(destVersion.Tags) : null;
+        long newBytes = destVersion.Data?.LongLength ?? 0;
+        long replacedBytes = 0;
         lock (_Context._BucketLifecycleLock)
         {
             if (!ReferenceEquals(_Context.GetBucket(destBucket), destB))
@@ -429,12 +451,13 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
             var destObj = destB.GetOrAdd(destKey, _ => new StoredObject());
             lock (destObj.SyncRoot)
             {
-                long replacedBytes = destVersion.VersionId == "null"
+                replacedBytes = destVersion.VersionId == "null"
                     ? destObj.Versions.Where(entry => entry.VersionId == "null").Sum(entry => entry.Data?.LongLength ?? 0)
                     : 0;
-                _Context.EnsureCapacity((destVersion.Data?.LongLength ?? 0) - replacedBytes);
+                _Context.EnsureCapacity(newBytes - replacedBytes);
                 InMemoryObjectVersions.Add(destObj, destVersion);
                 destObj.Tags = destTags;
+                _Context.ApplyStoredBytesDelta(newBytes - replacedBytes);
             }
         }
 

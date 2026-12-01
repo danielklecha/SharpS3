@@ -209,6 +209,7 @@ public interface ISharpS3Client : IDisposable
         string sourceKey,
         string destinationBucket,
         string destinationKey,
+        string? sourceVersionId = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -248,31 +249,31 @@ public interface ISharpS3Client : IDisposable
     // --- Object Tagging Operations ---
 
     /// <summary>
-    /// Retrieves object tags.
+    /// Retrieves object tags for a specific object version. Pass null for versionId to get latest version tags.
     /// </summary>
-    Task<Tagging> GetObjectTagsAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    Task<Tagging> GetObjectTagsAsync(string bucket, string key, string? versionId = null, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Sets object tags.
+    /// Sets object tags for a specific object version. Pass null for versionId to set tags on latest version.
     /// </summary>
-    Task SetObjectTagsAsync(string bucket, string key, Tagging tags, CancellationToken cancellationToken = default);
+    Task SetObjectTagsAsync(string bucket, string key, string? versionId, Tagging tags, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Deletes object tags.
+    /// Deletes object tags for a specific object version. Pass null for versionId to delete tags from latest version.
     /// </summary>
-    Task DeleteObjectTagsAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    Task DeleteObjectTagsAsync(string bucket, string key, string? versionId = null, CancellationToken cancellationToken = default);
 
     // --- Object ACL Operations ---
 
     /// <summary>
-    /// Retrieves the object access control policy.
+    /// Retrieves the object access control policy for a specific object version. Pass null for versionId to get latest version ACL.
     /// </summary>
-    Task<AccessControlPolicy> GetObjectAclAsync(string bucket, string key, CancellationToken cancellationToken = default);
+    Task<AccessControlPolicy> GetObjectAclAsync(string bucket, string key, string? versionId = null, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Replaces the object access control policy.
+    /// Replaces the object access control policy for a specific object version. Pass null for versionId to set ACL on latest version.
     /// </summary>
-    Task SetObjectAclAsync(string bucket, string key, AccessControlPolicy acl, CancellationToken cancellationToken = default);
+    Task SetObjectAclAsync(string bucket, string key, string? versionId, AccessControlPolicy acl, CancellationToken cancellationToken = default);
 
     // --- Object Governance Operations ---
 

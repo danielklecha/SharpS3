@@ -208,12 +208,6 @@ public class AwsChunkedDecodingStream : Stream
         while (_RemainingInUnbufferedChunk == 0)
         {
             string headerLine = await ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrEmpty(headerLine))
-            {
-                _EndOfStream = true;
-                return 0;
-            }
-
             long chunkSize = ParseChunkSize(headerLine);
 
             if (chunkSize == 0)
@@ -229,10 +223,7 @@ public class AwsChunkedDecodingStream : Stream
         int toRead = (int)Math.Min(count, _RemainingInUnbufferedChunk);
         int bytesRead = await ReadInnerBytesAsync(buffer, offset, toRead, cancellationToken).ConfigureAwait(false);
         if (bytesRead <= 0)
-        {
-            _EndOfStream = true;
-            return 0;
-        }
+            throw AwsChunkedErrors.Truncated($"Premature end of stream while reading chunk data ({_RemainingInUnbufferedChunk} bytes remaining).");
 
         _RemainingInUnbufferedChunk -= bytesRead;
         if (_RemainingInUnbufferedChunk == 0)
@@ -276,12 +267,6 @@ public class AwsChunkedDecodingStream : Stream
         while (_RemainingInUnbufferedChunk == 0)
         {
             string headerLine = ReadLineSync();
-            if (string.IsNullOrEmpty(headerLine))
-            {
-                _EndOfStream = true;
-                return 0;
-            }
-
             long chunkSize = ParseChunkSize(headerLine);
 
             if (chunkSize == 0)
@@ -297,10 +282,7 @@ public class AwsChunkedDecodingStream : Stream
         int toRead = (int)Math.Min(count, _RemainingInUnbufferedChunk);
         int bytesRead = ReadInnerBytesSync(buffer, offset, toRead);
         if (bytesRead <= 0)
-        {
-            _EndOfStream = true;
-            return 0;
-        }
+            throw AwsChunkedErrors.Truncated($"Premature end of stream while reading chunk data ({_RemainingInUnbufferedChunk} bytes remaining).");
 
         _RemainingInUnbufferedChunk -= bytesRead;
         if (_RemainingInUnbufferedChunk == 0)
@@ -345,12 +327,6 @@ public class AwsChunkedDecodingStream : Stream
         while (_RemainingInUnbufferedChunk == 0)
         {
             string headerLine = ReadLineSync();
-            if (string.IsNullOrEmpty(headerLine))
-            {
-                _EndOfStream = true;
-                return 0;
-            }
-
             long chunkSize = ParseChunkSize(headerLine);
 
             if (chunkSize == 0)
@@ -366,10 +342,7 @@ public class AwsChunkedDecodingStream : Stream
         int toRead = (int)Math.Min(buffer.Length, _RemainingInUnbufferedChunk);
         int bytesRead = ReadInnerSpanSync(buffer.Slice(0, toRead));
         if (bytesRead <= 0)
-        {
-            _EndOfStream = true;
-            return 0;
-        }
+            throw AwsChunkedErrors.Truncated($"Premature end of stream while reading chunk data ({_RemainingInUnbufferedChunk} bytes remaining).");
 
         _RemainingInUnbufferedChunk -= bytesRead;
         if (_RemainingInUnbufferedChunk == 0)
@@ -413,12 +386,6 @@ public class AwsChunkedDecodingStream : Stream
         while (_RemainingInUnbufferedChunk == 0)
         {
             string headerLine = await ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrEmpty(headerLine))
-            {
-                _EndOfStream = true;
-                return 0;
-            }
-
             long chunkSize = ParseChunkSize(headerLine);
 
             if (chunkSize == 0)
@@ -434,10 +401,7 @@ public class AwsChunkedDecodingStream : Stream
         int toRead = (int)Math.Min(buffer.Length, _RemainingInUnbufferedChunk);
         int bytesRead = await ReadInnerMemoryAsync(buffer.Slice(0, toRead), cancellationToken).ConfigureAwait(false);
         if (bytesRead <= 0)
-        {
-            _EndOfStream = true;
-            return 0;
-        }
+            throw AwsChunkedErrors.Truncated($"Premature end of stream while reading chunk data ({_RemainingInUnbufferedChunk} bytes remaining).");
 
         _RemainingInUnbufferedChunk -= bytesRead;
         if (_RemainingInUnbufferedChunk == 0)
@@ -452,11 +416,6 @@ public class AwsChunkedDecodingStream : Stream
     private async Task ReadAndVerifyNextChunkAsync(CancellationToken cancellationToken)
     {
         string headerLine = await ReadLineAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrEmpty(headerLine))
-        {
-            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The signed chunk stream is missing its final chunk."));
-        }
-
         long chunkSize = ParseChunkSize(headerLine);
         string? signature = ExtractSignature(headerLine);
 
@@ -563,6 +522,7 @@ public class AwsChunkedDecodingStream : Stream
                 }
             }
         }
+        await EnsureNoEncodedBytesRemainingAsync(cancellationToken).ConfigureAwait(false);
         HasFinalChunk = true;
         return trailerSig;
     }
@@ -575,23 +535,20 @@ public class AwsChunkedDecodingStream : Stream
         {
             cancellationToken.ThrowIfCancellationRequested();
             int b = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
-            if (b < 0) break;
+            if (b < 0)
+                throw AwsChunkedErrors.Truncated("Unexpected end of stream while reading an AWS-chunked line.");
 
             if (b == '\r')
             {
                 int next = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
-                if (next == '\n') break;
-                if (next >= 0)
-                {
-                    sb.Append((char)b);
-                    sb.Append((char)next);
-                    if (sb.Length > MaxLineLength)
-                        throw AwsChunkedErrors.Malformed($"Header line exceeds maximum length of {MaxLineLength} characters.");
-                }
-                break;
+                if (next < 0)
+                    throw AwsChunkedErrors.Truncated("Unexpected end of stream after carriage return.");
+                if (next != '\n')
+                    throw AwsChunkedErrors.Malformed("AWS-chunked lines must end with CRLF.");
+                return sb.ToString();
             }
             if (b == '\n')
-                break;
+                throw AwsChunkedErrors.Malformed("AWS-chunked lines must end with CRLF.");
 
             sb.Append((char)b);
             if (sb.Length > MaxLineLength)
@@ -600,26 +557,24 @@ public class AwsChunkedDecodingStream : Stream
             }
         }
 
-        return sb.ToString();
+        throw new InvalidOperationException("Unreachable.");
     }
 
     private async Task ConsumeCrLfAsync(CancellationToken cancellationToken)
     {
-        int b = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
-        if (b == '\r')
-        {
-            await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
-        }
+        int carriageReturn = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
+        if (carriageReturn < 0)
+            throw AwsChunkedErrors.Truncated("Unexpected end of stream after chunk data.");
+        int lineFeed = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
+        if (lineFeed < 0)
+            throw AwsChunkedErrors.Truncated("Unexpected end of stream after chunk data carriage return.");
+        if (carriageReturn != '\r' || lineFeed != '\n')
+            throw AwsChunkedErrors.Malformed("Chunk data must be followed by CRLF.");
     }
 
     private void ReadAndVerifyNextChunkSync()
     {
         string headerLine = ReadLineSync();
-        if (string.IsNullOrEmpty(headerLine))
-        {
-            throw new S3Exception(new Error(ErrorCode.SignatureDoesNotMatch, "The signed chunk stream is missing its final chunk."));
-        }
-
         long chunkSize = ParseChunkSize(headerLine);
         string? signature = ExtractSignature(headerLine);
 
@@ -725,6 +680,7 @@ public class AwsChunkedDecodingStream : Stream
                 }
             }
         }
+        EnsureNoEncodedBytesRemainingSync();
         HasFinalChunk = true;
         return trailerSig;
     }
@@ -736,23 +692,20 @@ public class AwsChunkedDecodingStream : Stream
         while (true)
         {
             int b = ReadInnerByteSync();
-            if (b < 0) break;
+            if (b < 0)
+                throw AwsChunkedErrors.Truncated("Unexpected end of stream while reading an AWS-chunked line.");
 
             if (b == '\r')
             {
                 int next = ReadInnerByteSync();
-                if (next == '\n') break;
-                if (next >= 0)
-                {
-                    sb.Append((char)b);
-                    sb.Append((char)next);
-                    if (sb.Length > MaxLineLength)
-                        throw AwsChunkedErrors.Malformed($"Header line exceeds maximum length of {MaxLineLength} characters.");
-                }
-                break;
+                if (next < 0)
+                    throw AwsChunkedErrors.Truncated("Unexpected end of stream after carriage return.");
+                if (next != '\n')
+                    throw AwsChunkedErrors.Malformed("AWS-chunked lines must end with CRLF.");
+                return sb.ToString();
             }
             if (b == '\n')
-                break;
+                throw AwsChunkedErrors.Malformed("AWS-chunked lines must end with CRLF.");
 
             sb.Append((char)b);
             if (sb.Length > MaxLineLength)
@@ -761,16 +714,32 @@ public class AwsChunkedDecodingStream : Stream
             }
         }
 
-        return sb.ToString();
+        throw new InvalidOperationException("Unreachable.");
     }
 
     private void ConsumeCrLfSync()
     {
-        int b = ReadInnerByteSync();
-        if (b == '\r')
-        {
-            _ = ReadInnerByteSync();
-        }
+        int carriageReturn = ReadInnerByteSync();
+        if (carriageReturn < 0)
+            throw AwsChunkedErrors.Truncated("Unexpected end of stream after chunk data.");
+        int lineFeed = ReadInnerByteSync();
+        if (lineFeed < 0)
+            throw AwsChunkedErrors.Truncated("Unexpected end of stream after chunk data carriage return.");
+        if (carriageReturn != '\r' || lineFeed != '\n')
+            throw AwsChunkedErrors.Malformed("Chunk data must be followed by CRLF.");
+    }
+
+    private async Task EnsureNoEncodedBytesRemainingAsync(CancellationToken cancellationToken)
+    {
+        int extra = await ReadInnerByteAsync(cancellationToken).ConfigureAwait(false);
+        if (extra >= 0)
+            throw AwsChunkedErrors.Malformed("Unexpected bytes after the final AWS-chunked terminator.");
+    }
+
+    private void EnsureNoEncodedBytesRemainingSync()
+    {
+        if (ReadInnerByteSync() >= 0)
+            throw AwsChunkedErrors.Malformed("Unexpected bytes after the final AWS-chunked terminator.");
     }
 
     private async Task<int> ReadInnerByteAsync(CancellationToken cancellationToken)

@@ -37,7 +37,7 @@ public class ObjectTaggingTests : SharpS3IntegrationTestBase
         }
 
         var client = CreateClient(Handler);
-        await client.SetObjectTagsAsync(bucket, key, tagging);
+        await client.SetObjectTagsAsync(bucket, key, null, tagging);
 
         serverRequest.Should().NotBeNull();
         serverRequest!.RequestType.Should().Be(S3RequestType.ObjectWriteTags);
