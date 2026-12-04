@@ -1,4 +1,4 @@
-namespace SharpS3.Storage.FileStorage;
+﻿namespace SharpS3.Storage.FileStorage;
 
 using System;
 using System.Collections.Concurrent;
@@ -72,6 +72,8 @@ internal sealed class FileSystemProviderContext
     internal Action<string>? DirectoryDeleter { get; set; }
     internal Action<string, bool>? RecursiveDirectoryDeleter { get; set; }
     internal Action<string>? FileDeleter { get; set; }
+    internal Action? RollbackFailure { get; set; }
+    internal Action<string>? BeforeCommitRecovery { get; set; }
 
 
     internal string UploadsDirectory
@@ -155,13 +157,17 @@ internal sealed class FileSystemProviderContext
     }
 
 
-    internal FileSystemProviderContext(string rootDirectory, string uploadsDirectory)
+    internal FileSystemProviderContext(
+    string rootDirectory,
+    string uploadsDirectory,
+    Action<string>? beforeCommitRecovery = null)
     {
         if (string.IsNullOrWhiteSpace(rootDirectory)) throw new ArgumentNullException(nameof(rootDirectory));
         if (string.IsNullOrWhiteSpace(uploadsDirectory)) throw new ArgumentNullException(nameof(uploadsDirectory));
 
         _RootDirectory = NormalizeDirectory(rootDirectory);
         _UploadsDirectory = NormalizeDirectory(uploadsDirectory);
+        BeforeCommitRecovery = beforeCommitRecovery;
 
         const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
         if (IsSameOrDescendant(_RootDirectory, _UploadsDirectory, comparison) ||
@@ -206,12 +212,11 @@ internal sealed class FileSystemProviderContext
     /// </summary>
     private bool HasExactCase(string bucketPath, string path)
     {
-        if (!IsCaseInsensitive || path.Length <= bucketPath.Length)
-            return true;
-
         var pending = new Stack<string>();
         string? current = path;
-        while (!string.IsNullOrEmpty(current) && current!.Length > bucketPath.Length)
+        while (IsCaseInsensitive &&
+               !string.IsNullOrEmpty(current) &&
+               current!.Length > bucketPath.Length)
         {
             pending.Push(current);
             current = Path.GetDirectoryName(current);
@@ -222,13 +227,12 @@ internal sealed class FileSystemProviderContext
             string component = pending.Pop();
             string? parent = Path.GetDirectoryName(component);
             string name = Path.GetFileName(component);
-            if (parent == null || !Directory.Exists(parent))
-                return true;
-            string? actual = Directory.EnumerateFileSystemEntries(parent, name).Select(Path.GetFileName).FirstOrDefault();
-            if (actual == null)
-                return true;
-            if (!string.Equals(actual, name, StringComparison.Ordinal))
-                return false;
+            if (parent != null && Directory.Exists(parent))
+            {
+                string? actual = Directory.EnumerateFileSystemEntries(parent, name).Select(Path.GetFileName).FirstOrDefault();
+                if (actual != null && !string.Equals(actual, name, StringComparison.Ordinal))
+                    return false;
+            }
         }
 
         return true;
@@ -271,25 +275,41 @@ internal sealed class FileSystemProviderContext
         string name = Guid.NewGuid().ToString("N") + ".probe";
         string source = Path.Combine(_UploadsDirectory, name);
         string destination = Path.Combine(_RootDirectory, name);
-        bool sourceCreated = false;
-        bool destinationCreated = false;
         try
         {
             using (new FileStream(source, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
-            sourceCreated = true;
             using (new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
-            destinationCreated = true;
-            File.Replace(source, destination, null);
-        }
-        catch (IOException ex)
-        {
-            throw new IOException("Storage and upload directories must support atomic file replacement on the same filesystem.", ex);
+            VerifyAtomicReplacement(source, destination);
         }
         finally
         {
-            if (sourceCreated && File.Exists(source)) File.Delete(source);
-            if (destinationCreated && File.Exists(destination)) File.Delete(destination);
+            File.Delete(source);
+            File.Delete(destination);
         }
+    }
+
+    internal static void VerifyAtomicReplacement(string source, string destination)
+    {
+        Exception? lastFailure = null;
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                File.Replace(source, destination, null);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                lastFailure = ex;
+                if (ex is IOException && attempt < 3)
+                    Thread.Sleep(25);
+                else
+                    break;
+            }
+        }
+        throw new IOException(
+            "Storage and upload directories must support atomic file replacement on the same filesystem.",
+            lastFailure);
     }
 
 
@@ -484,7 +504,7 @@ internal sealed class FileSystemProviderContext
             {
                 try
                 {
-                    Directory.Delete(directoryPath);
+                    DeleteEmptyDirectory(directoryPath);
                 }
                 catch (Exception rollbackException)
                 {
@@ -536,6 +556,7 @@ internal sealed class FileSystemProviderContext
             {
                 try
                 {
+                    RollbackFailure?.Invoke();
                     RecoverPreparedCommit(commit.Value);
                     if (File.Exists(commitPath))
                         File.Delete(commitPath);
@@ -580,6 +601,7 @@ internal sealed class FileSystemProviderContext
             pathLock.Wait();
             try
             {
+                BeforeCommitRecovery?.Invoke(commitPath);
                 if (!File.Exists(commitPath))
                     continue;
                 record = ReadCommitRecord(commitPath);
@@ -622,7 +644,7 @@ internal sealed class FileSystemProviderContext
         }
     }
 
-    private static void WriteCommitRecord(string commitPath, ObjectCommitRecord record, bool committed)
+    private void WriteCommitRecord(string commitPath, ObjectCommitRecord record, bool committed)
     {
         string tempPath = commitPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -648,8 +670,7 @@ internal sealed class FileSystemProviderContext
         }
         finally
         {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
+            DeleteFileIfExists(tempPath);
         }
     }
 
@@ -777,47 +798,74 @@ internal sealed class FileSystemProviderContext
 
     internal UploadState? GetUploadState(string uploadId, string stagingDir, bool cacheRecovered = true, bool requireValidState = false)
     {
-        if (_ActiveUploads.TryGetValue(uploadId, out var upload))
-            return upload;
+        if (_ActiveUploads.TryGetValue(uploadId, out var cached))
+            return cached;
 
-        string infoPath = Path.Combine(stagingDir, ".uploadinfo");
-        if (File.Exists(infoPath))
+        string infoPath = GetStagingInfoPath(stagingDir);
+        UploadState? recovered = TryReadAndParseUploadInfo(infoPath, uploadId);
+        if (recovered != null)
         {
-            FileSystemPathResolver.ThrowIfReparsePoint(infoPath);
-            var lines = File.ReadAllLines(infoPath);
-            if (lines.Length >= 2 && lines[0].Length > 0 && lines[1].Length > 0)
-            {
-                string rawBucket = lines[0].Trim();
-                string rawKey = lines[1].Trim();
-                var recovered = new UploadState
-                {
-                    UploadId = uploadId,
-                    Bucket = Uri.UnescapeDataString(rawBucket),
-                    Key = Uri.UnescapeDataString(rawKey)
-                };
-                if (lines.Length >= 3 &&
-                    DateTime.TryParse(lines[2].Trim(), CultureInfo.InvariantCulture,
-                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
-                        out DateTime initiated))
-                {
-                    recovered.Initiated = initiated;
-                }
-                if (lines.Length == 4 || (lines.Length >= 5 && (string.IsNullOrEmpty(lines[3]) || string.IsNullOrEmpty(lines[4]))))
-                    throw new InvalidDataException($"Multipart upload '{uploadId}' has invalid checksum metadata.");
-                if (lines.Length >= 5)
-                {
-                    try { recovered.ChecksumOptions = new MultipartChecksumOptions(lines[3], lines[4]); }
-                    catch (S3Exception ex) { throw new InvalidDataException($"Multipart upload '{uploadId}' has invalid checksum metadata.", ex); }
-                }
-                if (cacheRecovered)
-                    _ActiveUploads[uploadId] = recovered;
-                return recovered;
-            }
+            if (cacheRecovered)
+                _ActiveUploads[uploadId] = recovered;
+            return recovered;
         }
 
         if (requireValidState)
             throw new InvalidDataException($"Multipart upload '{uploadId}' has missing or invalid metadata.");
         return null;
+    }
+
+    private static string GetStagingInfoPath(string stagingDir) =>
+        Path.Combine(stagingDir, ".uploadinfo");
+
+    private static UploadState? TryReadAndParseUploadInfo(string infoPath, string uploadId)
+    {
+        if (!File.Exists(infoPath))
+            return null;
+
+        FileSystemPathResolver.ThrowIfReparsePoint(infoPath);
+        string[] lines = File.ReadAllLines(infoPath);
+        return ParseUploadInfoLines(lines, uploadId);
+    }
+
+    private static UploadState? ParseUploadInfoLines(string[] lines, string uploadId)
+    {
+        if (lines.Length < 2 || lines[0].Length == 0 || lines[1].Length == 0)
+            return null;
+
+        string rawBucket = lines[0].Trim();
+        string rawKey = lines[1].Trim();
+
+        var recovered = new UploadState
+        {
+            UploadId = uploadId,
+            Bucket = Uri.UnescapeDataString(rawBucket),
+            Key = Uri.UnescapeDataString(rawKey)
+        };
+
+        if (lines.Length >= 3 &&
+            DateTime.TryParse(lines[2].Trim(), CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                out DateTime initiated))
+        {
+            recovered.Initiated = initiated;
+        }
+
+        ValidateChecksumMetadata(lines, uploadId);
+
+        if (lines.Length >= 5)
+        {
+            try { recovered.ChecksumOptions = new MultipartChecksumOptions(lines[3], lines[4]); }
+            catch (S3Exception ex) { throw new InvalidDataException($"Multipart upload '{uploadId}' has invalid checksum metadata.", ex); }
+        }
+
+        return recovered;
+    }
+
+    private static void ValidateChecksumMetadata(string[] lines, string uploadId)
+    {
+        if (lines.Length == 4 || (lines.Length >= 5 && (string.IsNullOrEmpty(lines[3]) || string.IsNullOrEmpty(lines[4]))))
+            throw new InvalidDataException($"Multipart upload '{uploadId}' has invalid checksum metadata.");
     }
 
     /// <summary>
@@ -899,3 +947,4 @@ internal sealed class FileSystemProviderContext
     internal void PruneEmptyParentDirectories(string bucket, string path, string key) =>
         FileSystemPathResolver.PruneEmptyParentDirectories(_RootDirectory, bucket, path, key, DirectoryDeleter != null ? DirectoryDeleter : DeleteEmptyDirectory);
 }
+

@@ -173,6 +173,21 @@ public partial class CallbackStorageBackend : IS3StorageBackend
     /// </summary>
     public Func<string, BucketLoggingStatus, CancellationToken, Task>? SetBucketLogging { get => _Context.SetBucketLogging; set => _Context.SetBucketLogging = value; }
 
+    /// <summary>
+    /// Gets a bucket's policy.
+    /// </summary>
+    public Func<string, CancellationToken, Task<string>>? GetBucketPolicy { get => _Context.GetBucketPolicy; set => _Context.GetBucketPolicy = value; }
+
+    /// <summary>
+    /// Sets a bucket's policy.
+    /// </summary>
+    public Func<string, string, CancellationToken, Task>? PutBucketPolicy { get => _Context.PutBucketPolicy; set => _Context.PutBucketPolicy = value; }
+
+    /// <summary>
+    /// Deletes a bucket's policy.
+    /// </summary>
+    public Func<string, CancellationToken, Task>? DeleteBucketPolicy { get => _Context.DeleteBucketPolicy; set => _Context.DeleteBucketPolicy = value; }
+
     #endregion
 
     #region Object-Callbacks

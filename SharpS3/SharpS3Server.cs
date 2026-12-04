@@ -18,7 +18,7 @@ using SharpS3.Serialization;
 /// Default implementation of the transport-agnostic SharpS3 protocol engine.
 /// Decoupled from any web server or socket layer.
 /// </summary>
-public class SharpS3Server : ISharpS3Server
+public class SharpS3Server : ISharpS3Server, IDisposable
 {
     private static readonly IReadOnlyDictionary<string, string> _emptyQuery = new Dictionary<string, string>();
     private static readonly IReadOnlyDictionary<string, string[]> _emptyHeaders = new Dictionary<string, string[]>();
@@ -45,6 +45,7 @@ public class SharpS3Server : ISharpS3Server
             EnableSignatures = true,
             ValidateSignaturesBeforePreRequestHandler = true
         };
+        _Settings.KeyEncodingService ??= new KeyEncodingService();
         _Settings.ValidateConfiguration();
         Telemetry = new S3ServerTelemetry(_Settings.Telemetry, () => _Settings, () => true);
     }
@@ -60,7 +61,7 @@ public class SharpS3Server : ISharpS3Server
     {
         _Settings.ValidateConfiguration();
         RequestTelemetry? rt = Telemetry.BeginRequest();
-        RequestTelemetry.Current = rt;
+        using IDisposable telemetryScope = RequestTelemetry.Push(rt);
 
         try
         {
@@ -111,11 +112,13 @@ public class SharpS3Server : ISharpS3Server
                 }
             }
 
+            request.Telemetry = rt;
             return request;
         }
-        catch
+        catch (Exception ex)
         {
-            RequestTelemetry.Current = null;
+            rt?.MarkException(ex, S3ServerTelemetryNames.StageInternal);
+            rt?.Complete(ex);
             throw;
         }
     }
@@ -235,5 +238,12 @@ public class SharpS3Server : ISharpS3Server
     internal static Task ValidateSignatureAsync(S3Request request, SharpS3Settings settings, RequestTelemetry? rt, CancellationToken cancellationToken)
     {
         return S3RequestAuthenticator.ValidateSignatureAsync(request, settings, rt, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        Telemetry.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

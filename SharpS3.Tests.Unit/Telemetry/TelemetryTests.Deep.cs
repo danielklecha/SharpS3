@@ -20,6 +20,413 @@ using SharpS3.Storage.MemoryStorage;
 public class TelemetryDeepTests
 {
     [TestMethod]
+    public async Task ParallelDispatches_KeepRequestTelemetrySeparate()
+    {
+        string sourceName = "parallel-test-" + Guid.NewGuid().ToString("N");
+        var activities = new System.Collections.Concurrent.ConcurrentBag<Activity>();
+        var measurements = new System.Collections.Concurrent.ConcurrentBag<(string Name, long Value)>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == sourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activities.Add
+        };
+        ActivitySource.AddActivityListener(activityListener);
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == sourceName)
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            measurements.Add((instrument.Name, value)));
+        meterListener.Start();
+
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new System.Collections.Concurrent.ConcurrentDictionary<string, (RequestTelemetry? Before, RequestTelemetry? After)>();
+        int enteredCount = 0;
+        var settings = new SharpS3Settings { EnableSignatures = false };
+        settings.Telemetry.ActivitySourceName = sourceName;
+        settings.Telemetry.MeterName = sourceName;
+        settings.PreRequestHandler = async request =>
+        {
+            var before = RequestTelemetry.Current;
+            if (Interlocked.Increment(ref enteredCount) == 2)
+                entered.TrySetResult(true);
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            observed[request.RequestId] = (before, RequestTelemetry.Current);
+            return new S3ServerResponse { StatusCode = request.RawPath == "/" ? 200 : 418 };
+        };
+        var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+        var first = (S3Request)await server.ReceiveGetRequestAsync("/");
+        var second = (S3Request)await server.ReceiveGetRequestAsync("/parallel-bucket");
+        var firstTelemetry = first.Telemetry;
+        var secondTelemetry = second.Telemetry;
+        var firstTask = dispatcher.DispatchAsync(first);
+        var secondTask = dispatcher.DispatchAsync(second);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            measurements.Where(item => item.Name == S3ServerTelemetryNames.RequestsActive).Sum(item => item.Value).Should().Be(2);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+        }
+
+        using var firstResponse = await firstTask;
+        using var secondResponse = await secondTask;
+        firstTelemetry.Should().NotBeNull().And.NotBeSameAs(secondTelemetry);
+        observed[first.RequestId].Before.Should().BeSameAs(firstTelemetry);
+        observed[first.RequestId].After.Should().BeSameAs(firstTelemetry);
+        observed[second.RequestId].Before.Should().BeSameAs(secondTelemetry);
+        observed[second.RequestId].After.Should().BeSameAs(secondTelemetry);
+        var requests = activities.Where(activity => activity.DisplayName.StartsWith("S3 ", StringComparison.Ordinal)).ToArray();
+        requests.Should().HaveCount(2);
+        requests.Single(activity => Equals(activity.GetTagItem(S3ServerTelemetryNames.AttributeRequestId), first.RequestId))
+            .GetTagItem(S3ServerTelemetryNames.AttributeHttpStatusCode).Should().Be(200);
+        requests.Single(activity => Equals(activity.GetTagItem(S3ServerTelemetryNames.AttributeRequestId), second.RequestId))
+            .GetTagItem(S3ServerTelemetryNames.AttributeHttpStatusCode).Should().Be(418);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.RequestsActive).Sum(item => item.Value).Should().Be(0);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.Requests).Sum(item => item.Value).Should().Be(2);
+    }
+
+    [TestMethod]
+    public async Task DuplicateConcurrentDispatch_CompletesTelemetryOnce()
+    {
+        string sourceName = "duplicate-dispatch-" + Guid.NewGuid().ToString("N");
+        var measurements = new System.Collections.Concurrent.ConcurrentBag<(string Name, long Value)>();
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == sourceName)
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            measurements.Add((instrument.Name, value)));
+        meterListener.Start();
+
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settings = new SharpS3Settings
+        {
+            EnableSignatures = false,
+            PreRequestHandler = async _ =>
+            {
+                entered.TrySetResult(true);
+                await release.Task;
+                return new S3ServerResponse { StatusCode = 204 };
+            }
+        };
+        settings.Telemetry.ActivitySourceName = sourceName;
+        settings.Telemetry.MeterName = sourceName;
+        using var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+        var request = (S3Request)await server.ReceiveGetRequestAsync("/");
+
+        Task<S3ServerResponse> firstDispatch = dispatcher.DispatchAsync(request);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => dispatcher.DispatchAsync(request));
+        release.TrySetResult(true);
+
+        using S3ServerResponse response = await firstDispatch;
+        response.StatusCode.Should().Be(204);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.RequestsActive).Sum(item => item.Value).Should().Be(0);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.Requests).Sum(item => item.Value).Should().Be(1);
+    }
+
+    [TestMethod]
+    public async Task DetachedWork_CannotReuseTelemetryAfterCompletion()
+    {
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? detachedWork = null;
+        TelemetryStage? lateStage = null;
+        var settings = new SharpS3Settings
+        {
+            EnableSignatures = false,
+            PreRequestHandler = _ =>
+            {
+                detachedWork = Task.Run(async () =>
+                {
+                    childStarted.TrySetResult(true);
+                    await release.Task;
+                    lateStage = RequestTelemetry.StartCurrentStage("detached-stage");
+                });
+                return Task.FromResult<S3ServerResponse?>(new S3ServerResponse { StatusCode = 200 });
+            }
+        };
+
+        using var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+        var request = (S3Request)await server.ReceiveGetRequestAsync("/");
+        using S3ServerResponse response = await dispatcher.DispatchAsync(request);
+        await childStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        request.Telemetry.Should().BeNull();
+        release.TrySetResult(true);
+        await detachedWork!.WaitAsync(TimeSpan.FromSeconds(10));
+        lateStage.Should().BeNull();
+    }
+
+    [TestMethod]
+    public async Task AbandonedRequest_CompletesActiveTelemetry()
+    {
+        string sourceName = "abandoned-request-" + Guid.NewGuid().ToString("N");
+        var activities = new System.Collections.Concurrent.ConcurrentBag<Activity>();
+        var measurements = new System.Collections.Concurrent.ConcurrentBag<(string Name, long Value)>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == sourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activities.Add
+        };
+        ActivitySource.AddActivityListener(activityListener);
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == sourceName)
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            measurements.Add((instrument.Name, value)));
+        meterListener.Start();
+
+        var settings = new SharpS3Settings { EnableSignatures = false };
+        settings.Telemetry.ActivitySourceName = sourceName;
+        settings.Telemetry.MeterName = sourceName;
+        using var server = new SharpS3Server(settings);
+        var request = (S3Request)await server.ReceiveGetRequestAsync("/");
+        request.Dispose();
+
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.RequestsActive).Sum(item => item.Value).Should().Be(0);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.Requests).Sum(item => item.Value).Should().Be(1);
+        activities.Single(activity => activity.DisplayName.StartsWith("S3 ", StringComparison.Ordinal))
+            .GetTagItem(S3ServerTelemetryNames.AttributeHttpStatusCode).Should().Be(499);
+    }
+
+    [TestMethod]
+    public async Task CancelledDispatch_RecordsClientCancellationOutcome()
+    {
+        string sourceName = "cancelled-dispatch-" + Guid.NewGuid().ToString("N");
+        var activities = new System.Collections.Concurrent.ConcurrentBag<Activity>();
+        var measurements = new System.Collections.Concurrent.ConcurrentBag<(string Name, long Value)>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == sourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activities.Add
+        };
+        ActivitySource.AddActivityListener(activityListener);
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == sourceName)
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            measurements.Add((instrument.Name, value)));
+        meterListener.Start();
+
+        using var cancellation = new CancellationTokenSource();
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settings = new SharpS3Settings
+        {
+            EnableSignatures = false,
+            PreRequestHandler = async _ =>
+            {
+                entered.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellation.Token);
+                return null;
+            }
+        };
+        settings.Telemetry.ActivitySourceName = sourceName;
+        settings.Telemetry.MeterName = sourceName;
+        using var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+        var request = (S3Request)await server.ReceiveGetRequestAsync("/");
+
+        Task<S3ServerResponse> dispatch = dispatcher.DispatchAsync(request, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => dispatch);
+
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.RequestsActive).Sum(item => item.Value).Should().Be(0);
+        activities.Single(activity => activity.DisplayName.StartsWith("S3 ", StringComparison.Ordinal))
+            .GetTagItem(S3ServerTelemetryNames.AttributeHttpStatusCode).Should().Be(499);
+    }
+
+    [TestMethod]
+    public async Task AllConfiguredHooks_RecordStageAndCallbackTelemetry()
+    {
+        string sourceName = "hook-stages-" + Guid.NewGuid().ToString("N");
+        var stages = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var callbacks = new System.Collections.Concurrent.ConcurrentBag<string>();
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == sourceName)
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, _, tags, _) =>
+        {
+            if (instrument.Name != S3ServerTelemetryNames.CallbackInvocations) return;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == S3ServerTelemetryNames.AttributeCallback)
+                    callbacks.Add(tag.Value?.ToString()!);
+            }
+        });
+        meterListener.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
+        {
+            if (instrument.Name != S3ServerTelemetryNames.StageDuration) return;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == S3ServerTelemetryNames.AttributeStage)
+                    stages.Add(tag.Value?.ToString()!);
+            }
+        });
+        meterListener.Start();
+
+        var settings = new SharpS3Settings
+        {
+            EnableSignatures = false,
+            PreRequestHandler = _ => Task.FromResult<S3ServerResponse?>(null),
+            AuthenticatedRequestHandler = _ => Task.FromResult<S3ServerResponse?>(null),
+            PostRequestHandler = (_, _) => Task.CompletedTask
+        };
+        settings.Telemetry.ActivitySourceName = sourceName;
+        settings.Telemetry.MeterName = sourceName;
+        using var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+        var request = (S3Request)await server.ReceiveGetRequestAsync("/");
+        using S3ServerResponse response = await dispatcher.DispatchAsync(request);
+
+        response.StatusCode.Should().Be(200);
+        stages.Should().Contain(S3ServerTelemetryNames.StagePreRequestHandler);
+        stages.Should().Contain(S3ServerTelemetryNames.StageAuthenticatedRequestHandler);
+        stages.Should().Contain(S3ServerTelemetryNames.StagePostRequestHandler);
+        callbacks.Should().Contain(S3ServerTelemetryNames.StagePreRequestHandler);
+        callbacks.Should().Contain(S3ServerTelemetryNames.StageAuthenticatedRequestHandler);
+        callbacks.Should().Contain(S3ServerTelemetryNames.StagePostRequestHandler);
+    }
+
+    [TestMethod]
+    public async Task DispatchWithoutTelemetry_DoesNotCompleteInheritedRequestTelemetry()
+    {
+        string sourceName = "nested-test-" + Guid.NewGuid().ToString("N");
+        var activities = new System.Collections.Concurrent.ConcurrentBag<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == sourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activities.Add
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var settings = new SharpS3Settings { EnableSignatures = false };
+        settings.Telemetry.ActivitySourceName = sourceName;
+        var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+        RequestTelemetry? parentBefore = null;
+        RequestTelemetry? parentAfter = null;
+        RequestTelemetry? childTelemetry = null;
+        int completedBeforeParent = -1;
+        settings.PreRequestHandler = async request =>
+        {
+            if (request.RawPath != "/")
+            {
+                childTelemetry = RequestTelemetry.Current;
+                return new S3ServerResponse { StatusCode = 418 };
+            }
+
+            parentBefore = RequestTelemetry.Current;
+            var child = new S3Request("GET", "/nested-bucket", new Dictionary<string, string>(),
+                new Dictionary<string, string[]>(), Stream.Null, settings);
+            using var childResponse = await Task.Run(() => dispatcher.DispatchAsync(child));
+            childResponse.StatusCode.Should().Be(418);
+            parentAfter = RequestTelemetry.Current;
+            completedBeforeParent = activities.Count(activity => activity.DisplayName.StartsWith("S3 ", StringComparison.Ordinal));
+            return new S3ServerResponse { StatusCode = 202 };
+        };
+
+        var parent = (S3Request)await server.ReceiveGetRequestAsync("/");
+        var expectedTelemetry = parent.Telemetry;
+        using var response = await dispatcher.DispatchAsync(parent);
+        response.StatusCode.Should().Be(202);
+        expectedTelemetry.Should().NotBeNull();
+        parentBefore.Should().BeSameAs(expectedTelemetry);
+        parentAfter.Should().BeSameAs(expectedTelemetry);
+        childTelemetry.Should().BeNull();
+        completedBeforeParent.Should().Be(0);
+        var requestActivity = activities.Single(activity => activity.DisplayName.StartsWith("S3 ", StringComparison.Ordinal));
+        requestActivity.GetTagItem(S3ServerTelemetryNames.AttributeHttpStatusCode).Should().Be(202);
+    }
+
+    [TestMethod]
+    public async Task ReceiveAndDispatch_CompleteTelemetryForSuccessAndFailures()
+    {
+        string sourceName = "telemetry-test-" + Guid.NewGuid().ToString("N");
+        var activities = new System.Collections.Concurrent.ConcurrentBag<Activity>();
+        var measurements = new System.Collections.Concurrent.ConcurrentBag<(string Name, long Value)>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == sourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activities.Add
+        };
+        ActivitySource.AddActivityListener(activityListener);
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == sourceName)
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            measurements.Add((instrument.Name, value)));
+        meterListener.Start();
+
+        var settings = new SharpS3Settings { EnableSignatures = false };
+        settings.Telemetry.ActivitySourceName = sourceName;
+        settings.Telemetry.MeterName = sourceName;
+        var server = new SharpS3Server(settings);
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+
+        using (var outer = new Activity("host").Start())
+        {
+            var request = await server.ReceiveGetRequestAsync("/");
+            using var response = await dispatcher.DispatchAsync(request);
+            response.StatusCode.Should().Be(200);
+        }
+
+        var missing = await server.ReceiveGetRequestAsync("/missing-bucket");
+        await Assert.ThrowsExactlyAsync<S3Exception>(() => dispatcher.DispatchAsync(missing));
+
+        var unsupported = await server.ReceivePutRequestAsync("/missing-bucket/object", Stream.Null,
+            headers: new Dictionary<string, string[]> { ["x-amz-server-side-encryption"] = new[] { "AES256" } });
+        await Assert.ThrowsExactlyAsync<S3Exception>(() => dispatcher.DispatchAsync(unsupported));
+
+        var authSettings = new SharpS3Settings();
+        authSettings.Telemetry.ActivitySourceName = sourceName;
+        authSettings.Telemetry.MeterName = sourceName;
+        var authServer = new SharpS3Server(authSettings);
+        await Assert.ThrowsExactlyAsync<S3Exception>(() => authServer.ReceiveGetRequestAsync("/"));
+
+        var requests = activities.Where(activity => activity.DisplayName.StartsWith("S3 ", StringComparison.Ordinal)).ToArray();
+        requests.Should().HaveCount(4);
+        requests.Select(activity => activity.GetTagItem("http.response.status_code")).Should().BeEquivalentTo(new object[] { 200, 404, 501, 403 });
+        var success = requests.Single(activity => Equals(activity.GetTagItem("http.response.status_code"), 200));
+        success.GetTagItem(S3ServerTelemetryNames.AttributeHandler).Should().Be(S3ServerTelemetryNames.HandlerCallback);
+        activities.Should().Contain(activity => activity.DisplayName.StartsWith("callback ", StringComparison.Ordinal)
+            && activity.ParentSpanId == success.SpanId);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.RequestsActive).Sum(item => item.Value).Should().Be(0);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.Requests).Sum(item => item.Value).Should().Be(4);
+        measurements.Where(item => item.Name == S3ServerTelemetryNames.SignatureValidations).Sum(item => item.Value).Should().Be(1);
+    }
+
+    [TestMethod]
     public void RequestTelemetry_RecordPutCleanupFailure_WithAndWithoutActivity()
     {
         var settings = new SharpS3Settings();
@@ -431,13 +838,16 @@ public class TelemetryDeepTests
         var req500 = metricsOnlyTelemetry.BeginRequest()!;
         req500.Complete(500);
 
-        // 10. TelemetryStage double dispose (hits line 110: if (_Disposed) return;)
-        using (var doubleDisposeStage = reqWithoutActivity.StartStage("double-dispose-stage"))
+        // 10. Completed telemetry refuses new stages, and a live stage remains idempotently disposable.
+        reqWithoutActivity.StartStage("completed-stage").Should().BeNull();
+        var doubleDisposeRequest = metricsOnlyTelemetry.BeginRequest()!;
+        using (var doubleDisposeStage = doubleDisposeRequest.StartStage("double-dispose-stage"))
         {
             doubleDisposeStage.Should().NotBeNull();
             doubleDisposeStage!.Dispose();
             doubleDisposeStage.Dispose(); // second call
         }
+        doubleDisposeRequest.Complete(200);
 
         // 11. RequestTelemetry MarkResponseError with unexpected exception and InternalError (hits line 179)
         var reqInternalErr = metricsOnlyTelemetry.BeginRequest()!;
@@ -508,26 +918,18 @@ public class TelemetryDeepTests
         };
 
         var dispatcher = new S3RequestDispatcher(memBackend, settings);
-        var server = new SharpS3Server(settings);
-        var req = (S3Request)await server.ReceiveGetRequestAsync("/telemetry-bucket");
+        var req = new S3Request("GET", "/telemetry-bucket", new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(), Stream.Null, settings);
 
-        // Manually set an ambient RequestTelemetry.Current
         using var telemetry = new S3ServerTelemetry(new S3ServerTelemetrySettings(), () => settings, () => true);
         var rt = new RequestTelemetry(telemetry, startActivity: false);
+        req.Telemetry = rt;
 
-        RequestTelemetry.Current = rt;
-        try
-        {
-            var response = await dispatcher.DispatchAsync(req);
-            response.StatusCode.Should().Be(200);
+        using var response = await dispatcher.DispatchAsync(req);
+        response.StatusCode.Should().Be(200);
 
-            observedInPre.Should().BeSameAs(rt);
-            observedInPost.Should().BeSameAs(rt);
-        }
-        finally
-        {
-            RequestTelemetry.Current = null;
-        }
+        observedInPre.Should().BeSameAs(rt);
+        observedInPost.Should().BeSameAs(rt);
     }
 
     [TestMethod]

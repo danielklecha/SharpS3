@@ -17,6 +17,7 @@ public class StorageCoverageGapTests
         backend.ObjectLock.Should().BeNull();
         backend.ChecksumPut.Should().BeNull();
         backend.MultipartChecksums.Should().BeNull();
+        backend.MultipartUploadOptions.Should().BeNull();
         backend.ObjectRestore.Should().BeNull();
         backend.ListBucketsService.Should().BeNull();
         backend.BucketExistsService.Should().BeNull();
@@ -38,6 +39,9 @@ public class StorageCoverageGapTests
         backend.SetBucketWebsiteService.Should().BeNull();
         backend.DeleteBucketWebsiteService.Should().BeNull();
         backend.GetBucketLoggingService.Should().BeNull();
+        backend.GetBucketPolicyService.Should().BeNull();
+        backend.PutBucketPolicyService.Should().BeNull();
+        backend.DeleteBucketPolicyService.Should().BeNull();
         backend.SetBucketLoggingService.Should().BeNull();
         backend.GetObjectMetadataService.Should().BeNull();
         backend.GetObjectService.Should().BeNull();
@@ -73,6 +77,7 @@ public class StorageCoverageGapTests
         backend.ObjectLock.Should().BeNull();
         backend.ChecksumPut.Should().BeNull();
         backend.MultipartChecksums.Should().BeNull();
+        backend.MultipartUploadOptions.Should().BeNull();
         backend.ObjectRestore.Should().BeNull();
         backend.StorageCapabilities.Should().NotBeNull();
         backend.StorageCapabilities!.Capabilities.Should().Be(S3StorageCapabilities.None);

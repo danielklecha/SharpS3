@@ -190,8 +190,12 @@ public partial class S3RequestDispatcher
         Retention? retention = null;
         if (request.HeaderExists("x-amz-object-lock-mode") || request.HeaderExists("x-amz-object-lock-retain-until-date"))
         {
-            RetentionModeEnum retentionMode = mode == "GOVERNANCE" ? RetentionModeEnum.Governance
-                : mode == "COMPLIANCE" ? RetentionModeEnum.Compliance : RetentionModeEnum.None;
+            RetentionModeEnum retentionMode = mode switch
+            {
+                "GOVERNANCE" => RetentionModeEnum.Governance,
+                "COMPLIANCE" => RetentionModeEnum.Compliance,
+                _ => RetentionModeEnum.None
+            };
             if (retentionMode == RetentionModeEnum.None || !DateTimeOffset.TryParse(
                 until, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var date))
                 throw new S3Exception(new Error(ErrorCode.InvalidArgument, "A retention mode and retain-until date are required."));

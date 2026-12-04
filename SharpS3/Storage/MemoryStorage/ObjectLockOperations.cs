@@ -54,16 +54,12 @@ internal sealed class ObjectLockOperations : IS3ObjectLockBackend, IS3ObjectLock
             ObjectLockEnabled = source.ObjectLockEnabled,
             Rule = source.Rule == null ? null : new ObjectLockRule
             {
-                DefaultRetention = rule == null ? null : new DefaultRetention
+                DefaultRetention = new DefaultRetention
                 {
-                    Mode = rule.Mode,
+                    Mode = rule!.Mode,
                     Days = rule.Days,
                     Years = rule.Years,
-                    DefaultEventHold = rule.DefaultEventHold == null ? null : new EventHoldDuration
-                    {
-                        Days = rule.DefaultEventHold.Days,
-                        Years = rule.DefaultEventHold.Years
-                    }
+                    DefaultEventHold = null
                 }
             }
         };

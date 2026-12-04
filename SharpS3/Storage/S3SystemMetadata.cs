@@ -166,7 +166,7 @@ public static class S3SystemMetadata
                     return null;
                 sizes.Add(size);
             }
-            return sizes.Count == 0 ? null : sizes.ToArray();
+            return sizes.ToArray();
         }
         return null;
     }

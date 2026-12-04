@@ -457,7 +457,9 @@ public partial class S3RequestDispatcherTests
         try
         {
             var dispatcher = new S3RequestDispatcher(backend, settings);
-            using var response = await dispatcher.DispatchAsync(CreateBucketExistsRequest("telemetry-bucket"));
+            var request = CreateBucketExistsRequest("telemetry-bucket");
+            request.Telemetry = RequestTelemetry.Current;
+            using var response = await dispatcher.DispatchAsync(request);
             response.StatusCode.Should().Be(418);
             RequestTelemetry.Current!.Handler.Should().Be(S3ServerTelemetryNames.HandlerPreRequest);
         }
@@ -660,6 +662,7 @@ public partial class S3RequestDispatcherTests
             var newPut = new S3Request(
                 "PUT", "/bucket/new", new Dictionary<string, string>(),
                 new Dictionary<string, string[]>(), new MemoryStream(body));
+            newPut.Telemetry = RequestTelemetry.Current;
             var newPutAction = async () => await dispatcher.DispatchAsync(newPut);
             await newPutAction.Should().ThrowAsync<IOException>().WithMessage("put failed");
             cleanupCalls.Should().Be(0);
@@ -667,6 +670,7 @@ public partial class S3RequestDispatcherTests
             var existingPut = new S3Request(
                 "PUT", "/bucket/existing", new Dictionary<string, string>(),
                 new Dictionary<string, string[]>(), new MemoryStream(body));
+            existingPut.Telemetry = telemetry.BeginRequest();
             var existingPutAction = async () => await dispatcher.DispatchAsync(existingPut);
             await existingPutAction.Should().ThrowAsync<IOException>().WithMessage("put failed");
             cleanupCalls.Should().Be(0);
@@ -683,6 +687,7 @@ public partial class S3RequestDispatcherTests
                     ["content-length"] = new[] { partBody.Length.ToString() }
                 },
                 new MemoryStream(partBody));
+            partRequest.Telemetry = telemetry.BeginRequest();
             var partAction = async () => await dispatcher.DispatchAsync(partRequest);
             await partAction.Should().ThrowAsync<IOException>().WithMessage("part failed");
             cleanupCalls.Should().Be(0);

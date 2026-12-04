@@ -45,6 +45,12 @@ public partial class FileSystemStorageBackend
     /// <inheritdoc />
     public IS3SetBucketLoggingService? SetBucketLoggingService => _BucketMetadata;
     /// <inheritdoc />
+    public IS3GetBucketPolicyService? GetBucketPolicyService => _BucketMetadata;
+    /// <inheritdoc />
+    public IS3PutBucketPolicyService? PutBucketPolicyService => _BucketMetadata;
+    /// <inheritdoc />
+    public IS3DeleteBucketPolicyService? DeleteBucketPolicyService => _BucketMetadata;
+    /// <inheritdoc />
     public IS3GetObjectMetadataService? GetObjectMetadataService => _ObjectOperations;
     /// <inheritdoc />
     public IS3GetObjectService? GetObjectService => _ObjectOperations;

@@ -456,88 +456,119 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
         if (string.IsNullOrWhiteSpace(destKey) || destKey.Trim('/').Length == 0)
             throw new S3Exception(new Error(ErrorCode.InvalidRequest));
 
-        SemaphoreSlim bucketLock = _Context.GetBucketLock(destBucket);
-        string srcPath = _Context.GetObjectPath(srcBucket, srcKey);
-        _Context.GetObjectPathForWrite(destBucket, destKey);
-        if (!FileSystemPathResolver.IsDirectoryKey(destKey) && !FileSystemPathResolver.IsDirectoryKey(srcKey))
-            return await CopyFileObjectAsync(srcPath, destBucket, destKey, metadata, cancellationToken).ConfigureAwait(false);
+        bool destIsDir = FileSystemPathResolver.IsDirectoryKey(destKey);
+        bool srcIsDir = FileSystemPathResolver.IsDirectoryKey(srcKey);
 
+        // File -> File: copy without holding bucket lock during byte transfer
+        if (!destIsDir && !srcIsDir)
+        {
+            string fileSrcPath = _Context.GetObjectPath(srcBucket, srcKey);
+            return await CopyFileObjectAsync(fileSrcPath, destBucket, destKey, metadata, cancellationToken).ConfigureAwait(false);
+        }
+
+        // All other cases require bucket lock for directory creation/pruning
+        SemaphoreSlim bucketLock = _Context.GetBucketLock(destBucket);
+        string dirSrcPath = _Context.GetObjectPath(srcBucket, srcKey);
+        _Context.GetObjectPathForWrite(destBucket, destKey);
         await bucketLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!_Context.ObjectExists(srcPath, srcKey)) throw new S3Exception(new Error(ErrorCode.NoSuchKey));
+            if (!_Context.ObjectExists(dirSrcPath, srcKey)) throw new S3Exception(new Error(ErrorCode.NoSuchKey));
 
-            string destPath = _Context.GetObjectPathForWrite(destBucket, destKey);
-            if (FileSystemPathResolver.IsDirectoryKey(destKey))
-            {
-                string destDirPath = FileSystemPathResolver.GetTargetPath(destPath, destKey);
-                string srcTargetPath = FileSystemPathResolver.GetTargetPath(srcPath, srcKey);
-                var srcDirMeta = _Context.ReadMeta(srcTargetPath);
-                var destDirUserMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                var srcDirUserMeta = metadata ?? srcDirMeta?.UserMetadata;
-                if (srcDirUserMeta != null)
-                {
-                    foreach (var kvp in srcDirUserMeta) destDirUserMeta[kvp.Key] = kvp.Value;
-                }
-
-                var destDirMeta = new FileMetadata
-                {
-                    ContentType = srcDirMeta?.ContentType ?? "application/x-directory",
-                    ETag = srcDirMeta?.ETag ?? "\"d41d8cd98f00b204e9800998ecf8427e\"",
-                    Checksum = srcDirMeta?.Checksum,
-                    LastModified = DateTime.UtcNow,
-                    UserMetadata = destDirUserMeta
-                };
-                await _Context.CommitDirectoryMarkerAsync(destDirPath, destDirMeta, cancellationToken).ConfigureAwait(false);
-                return new CopyObjectResult(destDirMeta.ETag, destDirMeta.LastModified);
-            }
-
-            string? destDir = Path.GetDirectoryName(destPath);
-            if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
-
-            var srcMeta = _Context.ReadMeta(srcPath);
-            var destUserMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var srcUserMeta = metadata ?? srcMeta?.UserMetadata;
-            if (srcUserMeta != null)
-            {
-                foreach (var kvp in srcUserMeta) destUserMeta[kvp.Key] = kvp.Value;
-            }
-
-            var destMeta = new FileMetadata
-            {
-                ContentType = srcMeta?.ContentType ?? Constants.ContentTypeOctetStream,
-                ETag = srcMeta?.ETag ?? "\"\"",
-                Checksum = srcMeta?.Checksum,
-                LastModified = DateTime.UtcNow,
-                UserMetadata = destUserMeta
-            };
-            string tempCopyPath = Path.Combine(_Context.UploadsDirectory, Guid.NewGuid().ToString("N") + ".copy.tmp");
-            try
-            {
-                File.Copy(srcPath, tempCopyPath, overwrite: false);
-                if (srcMeta?.Checksum?.Type == "COMPOSITE")
-                {
-                    destMeta.Checksum = new ObjectChecksum
-                    {
-                        Algorithm = srcMeta.Checksum.Algorithm,
-                        Type = "FULL_OBJECT",
-                        Value = await FileSystemProviderContext.CalculateChecksumFileAsync(tempCopyPath, srcMeta.Checksum.Algorithm, cancellationToken).ConfigureAwait(false)
-                    };
-                }
-                await _Context.CommitObjectAsync(tempCopyPath, destPath, destMeta, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                _Context.DeleteFileIfExists(tempCopyPath);
-            }
-
-            var result = new CopyObjectResult(destMeta.ETag, destMeta.LastModified);
-            return result;
+            return destIsDir && srcIsDir
+                ? await CopyDirectoryMarkerAsync(dirSrcPath, srcKey, destBucket, destKey, metadata, cancellationToken).ConfigureAwait(false)
+                : await CopyFileToDirectoryAsync(dirSrcPath, srcKey, destBucket, destKey, metadata, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             bucketLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Copies a directory marker (source is a directory, destination is a directory).
+    /// </summary>
+    private async Task<CopyObjectResult> CopyDirectoryMarkerAsync(
+        string srcPath, string srcKey, string destBucket, string destKey, Dictionary<string, string>? metadata, CancellationToken cancellationToken)
+    {
+        string destPath = _Context.GetObjectPathForWrite(destBucket, destKey);
+        string destDirPath = FileSystemPathResolver.GetTargetPath(destPath, destKey);
+        string srcTargetPath = FileSystemPathResolver.GetTargetPath(srcPath, srcKey);
+        var srcDirMeta = _Context.ReadMeta(srcTargetPath);
+
+        var destDirMeta = BuildDestinationMetadata(
+            srcDirMeta,
+            metadata,
+            defaultContentType: "application/x-directory",
+            defaultETag: "\"d41d8cd98f00b204e9800998ecf8427e\"");
+
+        await _Context.CommitDirectoryMarkerAsync(destDirPath, destDirMeta, cancellationToken).ConfigureAwait(false);
+        return new CopyObjectResult(destDirMeta.ETag, destDirMeta.LastModified);
+    }
+
+    /// <summary>
+    /// Copies a file object into a destination directory (source is a file, destination is a directory).
+    /// </summary>
+    private async Task<CopyObjectResult> CopyFileToDirectoryAsync(
+        string srcPath, string srcKey, string destBucket, string destKey, Dictionary<string, string>? metadata, CancellationToken cancellationToken)
+    {
+        string destPath = _Context.GetObjectPathForWrite(destBucket, destKey);
+        string? destDir = Path.GetDirectoryName(destPath);
+        if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
+
+        var srcMeta = _Context.ReadMeta(srcPath);
+        var destMeta = BuildDestinationMetadata(
+            srcMeta,
+            metadata,
+            defaultContentType: Constants.ContentTypeOctetStream,
+            defaultETag: "\"\"");
+
+        string tempCopyPath = Path.Combine(_Context.UploadsDirectory, Guid.NewGuid().ToString("N") + ".copy.tmp");
+        try
+        {
+            File.Copy(srcPath, tempCopyPath, overwrite: false);
+
+            // Compute checksum for composite checksums
+            if (srcMeta?.Checksum?.Type == "COMPOSITE")
+            {
+                destMeta.Checksum = new ObjectChecksum
+                {
+                    Algorithm = srcMeta.Checksum.Algorithm,
+                    Type = "FULL_OBJECT",
+                    Value = await FileSystemProviderContext.CalculateChecksumFileAsync(tempCopyPath, srcMeta.Checksum.Algorithm, cancellationToken).ConfigureAwait(false)
+                };
+            }
+
+            await _Context.CommitObjectAsync(tempCopyPath, destPath, destMeta, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _Context.DeleteFileIfExists(tempCopyPath);
+        }
+
+        return new CopyObjectResult(destMeta.ETag, destMeta.LastModified);
+    }
+
+    /// <summary>
+    /// Builds destination metadata by merging source metadata with optional override metadata.
+    /// </summary>
+    private static FileMetadata BuildDestinationMetadata(FileMetadata? srcMeta, Dictionary<string, string>? metadata, string defaultContentType, string defaultETag)
+    {
+        var destUserMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var srcUserMeta = metadata ?? srcMeta?.UserMetadata;
+        if (srcUserMeta != null)
+        {
+            foreach (var kvp in srcUserMeta) destUserMeta[kvp.Key] = kvp.Value;
+        }
+
+        return new FileMetadata
+        {
+            ContentType = srcMeta?.ContentType ?? defaultContentType,
+            ETag = srcMeta?.ETag ?? defaultETag,
+            Checksum = srcMeta?.Checksum,
+            LastModified = DateTime.UtcNow,
+            UserMetadata = destUserMeta
+        };
     }
 
     /// <summary>

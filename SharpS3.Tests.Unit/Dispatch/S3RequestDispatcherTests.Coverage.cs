@@ -59,6 +59,7 @@ public partial class S3RequestDispatcherTests
         public IReadOnlyDictionary<string, string> QueryParameters => new Dictionary<string, string>();
         public Stream BodyStream => Stream.Null;
         public object? Metadata { get; set; }
+        public void Dispose() { }
     }
 
     private class CustomMetadataBackend : InMemoryStorageBackend, IS3StorageBackend, IS3GetObjectMetadataService
@@ -369,7 +370,7 @@ public partial class S3RequestDispatcherTests
         respPartNullStream.StatusCode.Should().Be(200);
 
         // 7. OperationLimits is null -> limits checking skipped for ObjectWrite and ObjectUploadPart
-        var settingsNullLimits = new SharpS3Settings { EnableSignatures = false, OperationLimits = null!  };
+        var settingsNullLimits = new SharpS3Settings { EnableSignatures = false, OperationLimits = null! };
         var dispatcherNullLimits = new S3RequestDispatcher(backend, settingsNullLimits);
 
         using var putStreamNullLimits = new MemoryStream(new byte[] { 1, 2, 3 });
@@ -425,12 +426,14 @@ public partial class S3RequestDispatcherTests
         {
             // Lines 169 (StartCallback), 139 (Complete)
             var reqService = BuildRequest("GET", "/");
+            reqService.Telemetry = rt;
             reqService.RequestType = S3RequestType.ServiceExists;
             var respService = await dispatcher.DispatchAsync(reqService);
             respService.StatusCode.Should().Be(200);
 
             // Line 363: ObjectRead -> rt.RecordObjectSize(objPayload.ContentLength)
             var reqGet = BuildRequest("GET", "/validbucket/sample.txt");
+            reqGet.Telemetry = telemetry.BeginRequest();
             reqGet.RequestType = S3RequestType.ObjectRead;
             reqGet.Bucket = "validbucket";
             reqGet.Key = "sample.txt";
@@ -439,6 +442,7 @@ public partial class S3RequestDispatcherTests
 
             // Line 387: ObjectReadRange -> rt.RecordObjectSize(rangePayload.ContentLength)
             var reqRange = BuildRequest("GET", "/validbucket/sample.txt");
+            reqRange.Telemetry = telemetry.BeginRequest();
             reqRange.RequestType = S3RequestType.ObjectReadRange;
             reqRange.Bucket = "validbucket";
             reqRange.Key = "sample.txt";
@@ -449,6 +453,7 @@ public partial class S3RequestDispatcherTests
 
             // Line 427: ObjectWrite -> rt.RecordObjectSize(contentLength)
             var reqPut = BuildRequest("PUT", "/validbucket/new.bin", body: new MemoryStream(new byte[] { 1, 2, 3 }));
+            reqPut.Telemetry = telemetry.BeginRequest();
             reqPut.RequestType = S3RequestType.ObjectWrite;
             reqPut.Bucket = "validbucket";
             reqPut.Key = "new.bin";
@@ -459,6 +464,7 @@ public partial class S3RequestDispatcherTests
             // Line 532: ObjectUploadPart -> rt.RecordObjectSize(partLength)
             var initMp = await backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("validbucket", "upload.bin");
             var reqPart = BuildRequest("PUT", "/validbucket/upload.bin", query: new Dictionary<string, string> { ["partNumber"] = "1", ["uploadId"] = initMp.UploadId }, body: new MemoryStream(new byte[] { 1, 2 }));
+            reqPart.Telemetry = telemetry.BeginRequest();
             reqPart.RequestType = S3RequestType.ObjectUploadPart;
             reqPart.Bucket = "validbucket";
             reqPart.Key = "upload.bin";
@@ -470,6 +476,7 @@ public partial class S3RequestDispatcherTests
 
             // Line 127: Exception inside InternalDispatchAsync -> rt.MarkException
             var reqMissingKey = BuildRequest("GET", "/validbucket/missing.txt");
+            reqMissingKey.Telemetry = telemetry.BeginRequest();
             reqMissingKey.RequestType = S3RequestType.ObjectRead;
             reqMissingKey.Bucket = "validbucket";
             reqMissingKey.Key = "missing.txt";
@@ -489,6 +496,7 @@ public partial class S3RequestDispatcherTests
         try
         {
             var reqSig = BuildRequest("GET", "/validbucket/sample.txt");
+            reqSig.Telemetry = rtSigSuccess;
             reqSig.RequestType = S3RequestType.ObjectRead;
             reqSig.Bucket = "validbucket";
             reqSig.Key = "sample.txt";
@@ -518,6 +526,7 @@ public partial class S3RequestDispatcherTests
         try
         {
             var reqSigFail = BuildRequest("GET", "/validbucket/sample.txt");
+            reqSigFail.Telemetry = rtSigFail;
             reqSigFail.RequestType = S3RequestType.ObjectRead;
             reqSigFail.Bucket = "validbucket";
             reqSigFail.Key = "sample.txt";
@@ -566,7 +575,7 @@ public partial class S3RequestDispatcherTests
             .Which.Error.Code.Should().Be(ErrorCode.EntityTooLarge);
 
         // 2. Line 643: OperationLimits is null -> falls back to default 10MB
-        var settingsNullLimits = new SharpS3Settings { EnableSignatures = false, OperationLimits = null!  };
+        var settingsNullLimits = new SharpS3Settings { EnableSignatures = false, OperationLimits = null! };
         var dispatcherNullLimits = new S3RequestDispatcher(backend, settingsNullLimits);
         using var validStream = StringToStreamCoverage("<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>");
         var reqNullLimits = BuildRequest("PUT", "/validbucket", new() { ["tagging"] = "" }, body: validStream);
@@ -2272,6 +2281,7 @@ public partial class S3RequestDispatcherTests
         // 2. With telemetry active (rt != null)
         var serverTelemetry = new S3ServerTelemetry(new S3ServerTelemetrySettings(), () => settings, () => true);
         var rt = new RequestTelemetry(serverTelemetry, startActivity: false);
+        req.Telemetry = rt;
         RequestTelemetry.Current = rt;
         var act2 = async () => await dispatcher.DispatchAsync(req);
         (await act2.Should().ThrowAsync<InvalidOperationException>())

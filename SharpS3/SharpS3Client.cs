@@ -37,6 +37,7 @@ public class SharpS3Client : ISharpS3Client
     public SharpS3Client(SharpS3ClientOptions options, HttpClient? httpClient = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
+        _options.KeyEncodingService ??= new KeyEncodingService();
         if (httpClient != null)
         {
             _httpClient = httpClient;
@@ -303,6 +304,36 @@ public class SharpS3Client : ISharpS3Client
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc />
+    public async Task<string> GetBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(bucket)) throw new ArgumentNullException(nameof(bucket));
+        var query = new Dictionary<string, string> { { "policy", "" } };
+        using var response = await SendRequestAsync(HttpMethod.Get, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        return await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task PutBucketPolicyAsync(string bucket, string policy, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(bucket)) throw new ArgumentNullException(nameof(bucket));
+        if (string.IsNullOrWhiteSpace(policy)) throw new ArgumentNullException(nameof(policy));
+        var query = new Dictionary<string, string> { { "policy", "" } };
+        using var content = new StringContent(policy, Encoding.UTF8, "application/json");
+        using var response = await SendRequestAsync(HttpMethod.Put, bucket, key: null, queryParams: new Dictionary<string, string> { { "policy", "" } }, content: content, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task DeleteBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(bucket)) throw new ArgumentNullException(nameof(bucket));
+        var query = new Dictionary<string, string> { { "policy", "" } };
+        using var response = await SendRequestAsync(HttpMethod.Delete, bucket, key: null, queryParams: query, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
     // --- Object Operations ---
 
     /// <inheritdoc />
@@ -334,8 +365,6 @@ public class SharpS3Client : ISharpS3Client
     {
         if (string.IsNullOrWhiteSpace(bucket)) throw new ArgumentNullException(nameof(bucket));
         if (string.IsNullOrWhiteSpace(key)) throw new ArgumentNullException(nameof(key));
-        if (versionId != null && string.IsNullOrEmpty(versionId)) throw new ArgumentNullException(nameof(versionId));
-
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (range != null)
         {
@@ -473,8 +502,6 @@ public class SharpS3Client : ISharpS3Client
     {
         if (string.IsNullOrWhiteSpace(bucket)) throw new ArgumentNullException(nameof(bucket));
         if (string.IsNullOrWhiteSpace(key)) throw new ArgumentNullException(nameof(key));
-        if (versionId != null && string.IsNullOrEmpty(versionId)) throw new ArgumentNullException(nameof(versionId));
-
         try
         {
             IDictionary<string, string>? query = versionId == null
@@ -538,8 +565,6 @@ public class SharpS3Client : ISharpS3Client
     {
         if (string.IsNullOrWhiteSpace(bucket)) throw new ArgumentNullException(nameof(bucket));
         if (string.IsNullOrWhiteSpace(key)) throw new ArgumentNullException(nameof(key));
-        if (versionId != null && string.IsNullOrEmpty(versionId)) throw new ArgumentNullException(nameof(versionId));
-
         IDictionary<string, string>? query = versionId == null
             ? null
             : new Dictionary<string, string> { ["versionId"] = versionId };
@@ -1356,11 +1381,21 @@ public class SharpS3Client : ISharpS3Client
                 }
                 else if (kvp.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (request.Content == null)
+                    // Do not add Content-Type via TryAddWithoutValidation when request.Content already has ContentType set.
+                    // The content's ContentType header takes precedence and avoids duplicate header values
+                    // that break signature verification (AWS canonicalizes duplicate headers with comma+space).
+                    if (request.Content != null && request.Content.Headers.ContentType != null)
                     {
-                        request.Content = new ByteArrayContent(Array.Empty<byte>());
+                        // Content-Type already set on the content; skip duplicate.
                     }
-                    request.Content.Headers.TryAddWithoutValidation("Content-Type", kvp.Value);
+                    else
+                    {
+                        if (request.Content == null)
+                        {
+                            request.Content = new ByteArrayContent(Array.Empty<byte>());
+                        }
+                        request.Content.Headers.TryAddWithoutValidation("Content-Type", kvp.Value);
+                    }
                 }
                 else
                 {
@@ -1384,6 +1419,8 @@ public class SharpS3Client : ISharpS3Client
         var builder = new UriBuilder(baseUri);
 
         var pathBuilder = new StringBuilder();
+        var keyEncoding = _options.KeyEncodingService!;
+        
         if (_options.ForcePathStyle || string.IsNullOrEmpty(bucket))
         {
             string basePath = baseUri.AbsolutePath.TrimEnd('/');
@@ -1391,7 +1428,7 @@ public class SharpS3Client : ISharpS3Client
 
             if (!string.IsNullOrEmpty(bucket))
             {
-                pathBuilder.Append('/').Append(Uri.EscapeDataString(bucket));
+                pathBuilder.Append('/').Append(keyEncoding.EncodeKeyForWire(bucket!));
             }
         }
         else
@@ -1402,11 +1439,7 @@ public class SharpS3Client : ISharpS3Client
 
         if (!string.IsNullOrEmpty(key))
         {
-            string[] segments = key!.Split('/');
-            for (int i = 0; i < segments.Length; i++)
-            {
-                pathBuilder.Append('/').Append(Uri.EscapeDataString(segments[i]));
-            }
+            pathBuilder.Append('/').Append(keyEncoding.EncodeKeyForWire(key!));
         }
 
         if (pathBuilder.Length == 0)

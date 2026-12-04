@@ -235,6 +235,12 @@ public class SharpS3Settings
     /// </summary>
     public SseSettings Sse { get; set; } = new();
 
+    /// <summary>
+    /// Key encoding service for S3 wire protocol (client and server).
+    /// Defaults to <see cref="KeyEncodingService"/> which implements AWS S3 compatible encoding.
+    /// </summary>
+    public IKeyEncodingService? KeyEncodingService { get; set; }
+
     internal void ValidateConfiguration()
     {
         if (Sse == null)

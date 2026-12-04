@@ -142,9 +142,9 @@ public partial class S3RequestDispatcher
         }
     }
 
-    private static S3ServerResponse CreateXmlResponse<T>(int statusCode, T model)
+    private static S3ServerResponse CreateXmlResponse<T>(int statusCode, T model, bool urlEncodeListing = false)
     {
-        string xml = SerializationHelper.SerializeXml(model!, true);
+        string xml = SerializationHelper.SerializeXml(model!, true, urlEncodeListing);
         byte[] bytes = Encoding.UTF8.GetBytes(xml);
         var resp = new S3ServerResponse
         {

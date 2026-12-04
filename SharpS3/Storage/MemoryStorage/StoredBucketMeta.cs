@@ -41,5 +41,10 @@ internal class StoredBucketMeta
     /// Gets or sets the bucket logging configuration.
     /// </summary>
     public BucketLoggingStatus? Logging { get; set; }
+
+    /// <summary>
+    /// Gets or sets the bucket policy document (JSON).
+    /// </summary>
+    public string? Policy { get; set; }
 }
 

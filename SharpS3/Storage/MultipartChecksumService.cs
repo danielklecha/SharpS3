@@ -25,18 +25,17 @@ public static class MultipartChecksumService
             ("CRC64NVME", requested.ChecksumCRC64NVME), ("SHA1", requested.ChecksumSHA1),
             ("SHA256", requested.ChecksumSHA256)
         };
-        int count = 0;
+        int count = values.Count(value => !string.IsNullOrEmpty(value.Item2));
+        if (count > 1)
+            throw new S3Exception(new Error(ErrorCode.InvalidPart, "Only one part checksum may be supplied."));
         foreach (var (algorithm, value) in values)
         {
             if (string.IsNullOrEmpty(value)) continue;
-            count++;
             if (options == null || stored == null)
                 throw new S3Exception(new Error(ErrorCode.NotImplemented, "Multipart checksums were not configured for this upload."));
             if (algorithm != options.Algorithm || !string.Equals(value, stored.Value, StringComparison.Ordinal))
                 throw new S3Exception(new Error(ErrorCode.InvalidPart, "Part checksum does not match."));
         }
-        if (count > 1)
-            throw new S3Exception(new Error(ErrorCode.InvalidRequest, "Only one part checksum may be supplied."));
         if (options != null && (stored == null || stored.Algorithm != options.Algorithm))
             throw new S3Exception(new Error(ErrorCode.InvalidPart, "The part checksum is missing."));
     }

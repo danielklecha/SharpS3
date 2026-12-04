@@ -726,7 +726,10 @@ internal static partial class S3XmlGeneratedSerializer
     internal static bool S3XmlEncodingHelperIsListing(string tag)
     {
         return tag == "Key" || tag == "Prefix" || tag == "Delimiter" || tag == "Marker"
-            || tag == "NextMarker" || tag == "StartAfter" || tag == "KeyMarker" || tag == "NextKeyMarker";
+            || tag == "NextMarker" || tag == "StartAfter" || tag == "KeyMarker" || tag == "NextKeyMarker"
+            || tag == "VersionIdMarker" || tag == "NextVersionIdMarker"
+            || tag == "UploadIdMarker" || tag == "NextUploadIdMarker"
+            || tag == "VersionId" || tag == "DeleteMarkerVersionId";
     }
 
     private static void GenerateLocationConstraintMethods(StringBuilder sb, string typeName, string methodName, string defaultRootName, string defaultNamespace)
@@ -761,9 +764,9 @@ internal static partial class S3XmlGeneratedSerializer
         sb.AppendLine("        if (obj.Name != null) writer.WriteElementString(\"Name\", obj.Name);");
         sb.AppendLine("        if (obj.Prefix != null) writer.WriteElementString(\"Prefix\", urlEncodeListingValues ? S3XmlEncodingHelper.UrlEncode(obj.Prefix) : obj.Prefix);");
         sb.AppendLine("        if (obj.KeyMarker != null) writer.WriteElementString(\"KeyMarker\", urlEncodeListingValues ? S3XmlEncodingHelper.UrlEncode(obj.KeyMarker) : obj.KeyMarker);");
-        sb.AppendLine("        if (obj.VersionIdMarker != null) writer.WriteElementString(\"VersionIdMarker\", obj.VersionIdMarker);");
+        sb.AppendLine("        if (obj.VersionIdMarker != null) writer.WriteElementString(\"VersionIdMarker\", urlEncodeListingValues ? S3XmlEncodingHelper.UrlEncode(obj.VersionIdMarker) : obj.VersionIdMarker);");
         sb.AppendLine("        if (obj.ShouldSerializeNextKeyMarker()) writer.WriteElementString(\"NextKeyMarker\", urlEncodeListingValues ? S3XmlEncodingHelper.UrlEncode(obj.NextKeyMarker) : obj.NextKeyMarker);");
-        sb.AppendLine("        if (obj.ShouldSerializeNextVersionIdMarker()) writer.WriteElementString(\"NextVersionIdMarker\", obj.NextVersionIdMarker);");
+        sb.AppendLine("        if (obj.ShouldSerializeNextVersionIdMarker()) writer.WriteElementString(\"NextVersionIdMarker\", urlEncodeListingValues ? S3XmlEncodingHelper.UrlEncode(obj.NextVersionIdMarker) : obj.NextVersionIdMarker);");
         sb.AppendLine("        writer.WriteElementString(\"MaxKeys\", XmlConvert.ToString(obj.MaxKeys));");
         sb.AppendLine("        if (obj.ShouldSerializeDelimiter()) writer.WriteElementString(\"Delimiter\", urlEncodeListingValues ? S3XmlEncodingHelper.UrlEncode(obj.Delimiter) : obj.Delimiter);");
         sb.AppendLine("        if (obj.ShouldSerializeEncodingType()) writer.WriteElementString(\"EncodingType\", obj.EncodingType);");

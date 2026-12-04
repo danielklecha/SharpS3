@@ -88,6 +88,15 @@ public interface IS3StorageBackend
     /// <summary>Gets the DeleteBucketWebsite operation, or null when unsupported.</summary>
     IS3DeleteBucketWebsiteService? DeleteBucketWebsiteService { get; }
 
+    /// <summary>Gets the GetBucketPolicy operation, or null when unsupported.</summary>
+    IS3GetBucketPolicyService? GetBucketPolicyService { get; }
+
+    /// <summary>Gets the PutBucketPolicy operation, or null when unsupported.</summary>
+    IS3PutBucketPolicyService? PutBucketPolicyService { get; }
+
+    /// <summary>Gets the DeleteBucketPolicy operation, or null when unsupported.</summary>
+    IS3DeleteBucketPolicyService? DeleteBucketPolicyService { get; }
+
     /// <summary>Gets the GetBucketLogging operation, or null when unsupported.</summary>
     IS3GetBucketLoggingService? GetBucketLoggingService { get; }
 

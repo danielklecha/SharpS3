@@ -37,6 +37,9 @@ internal sealed class CallbackProviderContext
     internal Func<string, CancellationToken, Task>? DeleteBucketWebsite { get; set; }
     internal Func<string, CancellationToken, Task<BucketLoggingStatus>>? GetBucketLogging { get; set; }
     internal Func<string, BucketLoggingStatus, CancellationToken, Task>? SetBucketLogging { get; set; }
+    internal Func<string, CancellationToken, Task<string>>? GetBucketPolicy { get; set; }
+    internal Func<string, string, CancellationToken, Task>? PutBucketPolicy { get; set; }
+    internal Func<string, CancellationToken, Task>? DeleteBucketPolicy { get; set; }
     internal Func<string, string, string?, CancellationToken, Task<ObjectMetadata?>>? GetObjectMetadata { get; set; }
     internal Func<string, string, long?, long?, string?, CancellationToken, Task<S3ObjectPayload>>? GetObject { get; set; }
     internal Func<string, string, Stream, long, string?, Dictionary<string, string>?, string?, string?, string?, string?, string?, CancellationToken, Task<string>>? PutObject { get; set; }

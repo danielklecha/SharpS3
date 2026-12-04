@@ -76,7 +76,6 @@ public class AuditFixesTests
     }
 
     [TestMethod]
-    [DataRow("DELETE", "/bucket?policy")]
     [DataRow("DELETE", "/bucket?cors")]
     [DataRow("DELETE", "/bucket?lifecycle")]
     [DataRow("DELETE", "/bucket?encryption")]

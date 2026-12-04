@@ -105,6 +105,27 @@ public interface IS3DeleteBucketTagsService
     Task DeleteBucketTagsAsync(string bucket, CancellationToken cancellationToken = default);
 }
 
+/// <summary>Provides the GetBucketPolicy storage operation.</summary>
+public interface IS3GetBucketPolicyService
+{
+    /// <summary>Executes the GetBucketPolicy operation.</summary>
+    Task<string> GetBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Provides the PutBucketPolicy storage operation.</summary>
+public interface IS3PutBucketPolicyService
+{
+    /// <summary>Executes the PutBucketPolicy operation.</summary>
+    Task PutBucketPolicyAsync(string bucket, string policy, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Provides the DeleteBucketPolicy storage operation.</summary>
+public interface IS3DeleteBucketPolicyService
+{
+    /// <summary>Executes the DeleteBucketPolicy operation.</summary>
+    Task DeleteBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default);
+}
+
 /// <summary>Provides the GetBucketVersioning storage operation.</summary>
 public interface IS3GetBucketVersioningService
 {

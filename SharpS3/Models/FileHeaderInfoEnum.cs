@@ -6,6 +6,10 @@
     /// <summary>
     /// File header info. 
     /// </summary>
+    /// <remarks>
+    /// This enum is not used in production code. SelectObjectContent not implemented.
+    /// Kept for potential future use or external consumers.
+    /// </remarks>
     public enum FileHeaderInfoEnum
     {
         /// <summary>

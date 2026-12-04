@@ -6,6 +6,7 @@ namespace SharpS3
     using System.Diagnostics;
     using System.Diagnostics.Metrics;
     using System.Reflection;
+    using System.Threading;
     using SharpS3.Exceptions;
 
     /// <summary>
@@ -70,7 +71,7 @@ namespace SharpS3
         private readonly Histogram<long>? _ObjectSize = null;
         private readonly Counter<long>? _LifecycleEvents = null;
 
-        private bool _Disposed = false;
+        private int _Disposed = 0;
 
         #endregion
 
@@ -148,7 +149,7 @@ namespace SharpS3
 
         internal RequestTelemetry? BeginRequest()
         {
-            if (_Disposed) return null;
+            if (Volatile.Read(ref _Disposed) != 0) return null;
 
             bool metricsObserved = _Meter != null
                 && (_Requests!.Enabled || _RequestDuration!.Enabled || _StageDuration!.Enabled || _CallbackDuration!.Enabled
@@ -326,8 +327,7 @@ namespace SharpS3
         /// </summary>
         public void Dispose()
         {
-            if (_Disposed) return;
-            _Disposed = true;
+            if (Interlocked.Exchange(ref _Disposed, 1) != 0) return;
 
             _Meter?.Dispose();
             _Source?.Dispose();

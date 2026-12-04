@@ -43,4 +43,10 @@ public class BucketMetadata
     /// </summary>
     [XmlElement(ElementName = "LocationConstraint")]
     public string? Location { get; set; }
+
+    /// <summary>
+    /// Gets or sets the bucket policy document (JSON).
+    /// </summary>
+    [XmlElement(ElementName = "Policy")]
+    public string? Policy { get; set; }
 }

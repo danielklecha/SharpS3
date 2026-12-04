@@ -29,9 +29,9 @@ public static class ObjectLockPolicy
             ObjectLockEnabled = configuration.ObjectLockEnabled,
             Rule = configuration.Rule == null ? null : new ObjectLockRule
             {
-                DefaultRetention = source == null ? null : new DefaultRetention
+                DefaultRetention = new DefaultRetention
                 {
-                    Mode = source.Mode,
+                    Mode = source!.Mode,
                     Days = source.Days,
                     Years = source.Years
                 }
@@ -60,8 +60,10 @@ public static class ObjectLockPolicy
         };
         if (snapshot.EventHold != null || snapshot.EventHoldDuration != null)
             throw new S3Exception(new Error(ErrorCode.NotImplemented, "Event hold is not supported."));
-        if ((snapshot.Mode != RetentionModeEnum.Governance && snapshot.Mode != RetentionModeEnum.Compliance) ||
-            snapshot.RetainUntilDate == null || snapshot.RetainUntilDate <= DateTime.UtcNow)
+        bool invalidMode = snapshot.Mode != RetentionModeEnum.Governance &&
+            snapshot.Mode != RetentionModeEnum.Compliance;
+        DateTime retainUntil = snapshot.RetainUntilDate ?? DateTime.MinValue;
+        if (invalidMode || retainUntil <= DateTime.UtcNow)
             throw new S3Exception(new Error(ErrorCode.InvalidArgument, "A retention mode and future retain-until date are required."));
         return snapshot;
     }
@@ -70,8 +72,8 @@ public static class ObjectLockPolicy
     public static void ValidateRetentionChange(Retention? current, Retention replacement)
     {
         replacement = CopyRetention(replacement);
-        if (current?.RetainUntilDate > DateTime.UtcNow &&
-            (replacement.RetainUntilDate < current.RetainUntilDate ||
+        if (current?.RetainUntilDate is DateTime currentUntil && currentUntil > DateTime.UtcNow &&
+            (replacement.RetainUntilDate!.Value < currentUntil ||
              (current.Mode == RetentionModeEnum.Compliance && replacement.Mode != RetentionModeEnum.Compliance)))
             throw new S3Exception(new Error(ErrorCode.AccessDenied, "Active retention cannot be shortened or weakened."));
     }

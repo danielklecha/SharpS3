@@ -119,8 +119,7 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
 
         lock (_Context._BucketLifecycleLock)
         {
-            if (!_Context._Uploads.TryGetValue(uploadId, out var current) || !ReferenceEquals(current, upload))
-                throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
+            _Context.EnsureUploadIsCurrent(uploadId, upload);
             long replacedBytes = upload.Parts.TryGetValue(partNumber, out StoredPart? previous)
                 ? previous.Data.LongLength
                 : 0;
@@ -260,10 +259,8 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
 
         lock (_Context._BucketLifecycleLock)
         {
-            if (!ReferenceEquals(_Context.GetBucket(upload.Bucket), destB))
-                throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
-            if (!_Context._Uploads.TryGetValue(uploadId, out var currentUpload) || !ReferenceEquals(currentUpload, upload))
-                throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
+            _Context.EnsureBucketIsCurrent(upload.Bucket, destB);
+            _Context.EnsureUploadIsCurrent(uploadId, upload);
             destVersion.VersionId = _Context.GetBucketVersioning(upload.Bucket).Status == VersioningStatusEnum.Enabled
                 ? Guid.NewGuid().ToString("N")
                 : "null";
@@ -277,10 +274,7 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
                 long netDelta = completeData.LongLength - replacedBytes - upload.StoredBytes;
                 _Context.EnsureCapacity(netDelta);
                 InMemoryObjectVersions.Add(destObj, destVersion);
-                if (netDelta > 0)
-                    _Context.AddStoredBytes(netDelta);
-                else if (netDelta < 0)
-                    _Context.RemoveStoredBytes(-netDelta);
+                _Context.ApplyStoredBytesDelta(netDelta);
             }
             _Context._Uploads.TryRemove(uploadId, out _);
         }
@@ -412,8 +406,7 @@ internal sealed class MultipartOperations : IS3MultipartOperationProvider, IS3Mu
         };
         lock (_Context._BucketLifecycleLock)
         {
-            if (!_Context._Uploads.TryGetValue(uploadId, out var current) || !ReferenceEquals(current, upload))
-                throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
+            _Context.EnsureUploadIsCurrent(uploadId, upload);
             long replacedBytes = upload.Parts.TryGetValue(partNumber, out StoredPart? previous)
                 ? previous.Data.LongLength
                 : 0;

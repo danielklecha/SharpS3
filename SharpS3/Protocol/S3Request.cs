@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
+using System.Threading;
 using SharpS3.Exceptions;
 using SharpS3.Models;
 using SharpS3.Serialization;
@@ -16,6 +17,15 @@ using SharpS3.Serialization;
 /// </summary>
 public class S3Request : IS3Request
 {
+    internal RequestTelemetry? Telemetry
+    {
+        get { return Volatile.Read(ref _Telemetry); }
+        set { Interlocked.Exchange(ref _Telemetry, value); }
+    }
+
+    private RequestTelemetry? _Telemetry;
+    private int _DispatchState;
+
     #region Public-Properties
 
     /// <summary>
@@ -351,6 +361,31 @@ public class S3Request : IS3Request
     /// User metadata or contextual object attached to this request.
     /// </summary>
     public object? Metadata { get; set; }
+
+    internal bool TryBeginDispatch()
+    {
+        return Interlocked.CompareExchange(ref _DispatchState, 1, 0) == 0;
+    }
+
+    internal void EndDispatch()
+    {
+        Interlocked.CompareExchange(ref _DispatchState, 0, 1);
+    }
+
+    internal RequestTelemetry? TakeTelemetry()
+    {
+        return Interlocked.Exchange(ref _Telemetry, null);
+    }
+
+    /// <summary>
+    /// Abandons an accepted request that will not be dispatched, completing any open request telemetry.
+    /// </summary>
+    public void Dispose()
+    {
+        if (Interlocked.CompareExchange(ref _DispatchState, 2, 0) == 0)
+            TakeTelemetry()?.Complete(499);
+        GC.SuppressFinalize(this);
+    }
 
     /// <summary>
     /// Indicates whether signature validation has already completed successfully for this request.
@@ -700,7 +735,10 @@ public class S3Request : IS3Request
             BucketNameValidator.Validate(Bucket!);
 
             string path = rawPath.TrimStart('/');
-            Key = string.IsNullOrEmpty(path) ? null : Uri.UnescapeDataString(path);
+            // ASP.NET Core already fully decodes the path except for '%2F' (which would change path segment boundaries).
+            // Calling Uri.UnescapeDataString again would double-decode and corrupt keys containing literal %2F, %25, etc.
+            // The correct key is obtained by splitting on '/' and using the segments as-is (single decode already done by server).
+            Key = string.IsNullOrEmpty(path) ? null : string.Join("/", path.Split('/').Select(s => s));
         }
         else
         {
@@ -726,7 +764,9 @@ public class S3Request : IS3Request
                     Bucket = pathWithoutLeading.Substring(0, slash);
                     BucketNameValidator.Validate(Bucket);
                     string rawKey = pathWithoutLeading.Substring(slash + 1);
-                    Key = string.IsNullOrEmpty(rawKey) ? null : Uri.UnescapeDataString(rawKey);
+                    // ASP.NET Core already fully decodes the path except for '%2F'.
+                    // Do not double-decode; use segments as-is.
+                    Key = string.IsNullOrEmpty(rawKey) ? null : string.Join("/", rawKey.Split('/').Select(s => s));
                 }
             }
         }
@@ -810,14 +850,16 @@ public class S3Request : IS3Request
             int question = remainder.IndexOf('?');
             if (question >= 0)
             {
-                CopySourceKey = Uri.UnescapeDataString(remainder.Substring(0, question));
+                // ASP.NET Core already fully decodes the path except for '%2F'. Do not double-decode.
+                CopySourceKey = string.Join("/", remainder.Substring(0, question).Split('/').Select(s => s));
                 string query = remainder.Substring(question + 1);
                 if (query.StartsWith("versionId=", StringComparison.OrdinalIgnoreCase))
                     CopySourceVersionId = query.Substring("versionId=".Length);
             }
             else
             {
-                CopySourceKey = Uri.UnescapeDataString(remainder);
+                // ASP.NET Core already fully decodes the path except for '%2F'. Do not double-decode.
+                CopySourceKey = string.Join("/", remainder.Split('/').Select(s => s));
             }
         }
 

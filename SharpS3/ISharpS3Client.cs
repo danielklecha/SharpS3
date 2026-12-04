@@ -108,6 +108,21 @@ public interface ISharpS3Client : IDisposable
     /// </summary>
     Task SetBucketLoggingAsync(string bucket, BucketLoggingStatus loggingStatus, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Retrieves the bucket policy for a bucket.
+    /// </summary>
+    Task<string> GetBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sets the bucket policy for a bucket.
+    /// </summary>
+    Task PutBucketPolicyAsync(string bucket, string policy, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Deletes the bucket policy for a bucket.
+    /// </summary>
+    Task DeleteBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default);
+
     // --- Object Operations ---
 
     /// <summary>

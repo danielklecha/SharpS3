@@ -71,43 +71,62 @@ public partial class S3RequestDispatcher
         if (genericRequest is not S3Request req)
             throw new ArgumentException("Request must be of type S3Request", nameof(genericRequest));
 
-        _Settings.ValidateConfiguration();
-        RejectUnsupportedEncryptionHeaders(req);
-        RejectUnsupportedObjectLockRequest(req);
-        RejectUnsupportedChecksumOperations(req);
-        ValidateDeclaredRequestBodySize(req);
-        var leases = new List<IDisposable>
-        {
-            await _RequestLimiter.AcquireAsync(req, cancellationToken).ConfigureAwait(false)
-        };
-        S3ServerResponse result;
-        var started = System.Diagnostics.Stopwatch.StartNew();
+        if (!req.TryBeginDispatch())
+            throw new InvalidOperationException("The S3 request is already being dispatched or was abandoned.");
+
+        RequestTelemetry? rt = req.TakeTelemetry();
+        using IDisposable telemetryScope = RequestTelemetry.Push(rt);
         try
         {
-            result = await DispatchCoreAsync(req, leases, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (AwsChunkedErrors.IsRequestError(ex))
-        {
-            ReleaseLeases(leases);
-            LogRequest(req, "IncompleteOrMalformedBody", started);
-            throw new S3Exception(new Error(ex is EndOfStreamException ? ErrorCode.IncompleteBody : ErrorCode.InvalidRequest, ex.Message), ex);
+            _Settings.ValidateConfiguration();
+            RejectUnsupportedEncryptionHeaders(req);
+            RejectUnsupportedObjectLockRequest(req);
+            RejectUnsupportedChecksumOperations(req);
+            ValidateDeclaredRequestBodySize(req);
+            var leases = new List<IDisposable>
+            {
+                await _RequestLimiter.AcquireAsync(req, cancellationToken).ConfigureAwait(false)
+            };
+            S3ServerResponse result;
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                result = await DispatchCoreAsync(req, leases, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (AwsChunkedErrors.IsRequestError(ex))
+            {
+                ReleaseLeases(leases);
+                LogRequest(req, "IncompleteOrMalformedBody", started);
+                throw new S3Exception(new Error(ex is EndOfStreamException ? ErrorCode.IncompleteBody : ErrorCode.InvalidRequest, ex.Message), ex);
+            }
+            catch (Exception ex)
+            {
+                ReleaseLeases(leases);
+                LogRequest(req, ex is S3Exception s3 ? s3.Error?.Code.ToString() ?? "S3Error" : ex.GetType().Name, started);
+                throw;
+            }
+
+            LogRequest(req, result.StatusCode.ToString(CultureInfo.InvariantCulture), started);
+
+            // Concurrency leases stay held until the host finishes streaming and disposes the response body.
+            if (result.BodyStream != null && result.BodyStream != Stream.Null &&
+                leases.Exists(lease => ((RequestLimiter.Lease)lease).HoldsSlot))
+                result.BodyStream = new LeaseReleasingStream(result.BodyStream, leases);
+            else
+                ReleaseLeases(leases);
+            rt?.Complete(result.StatusCode);
+            return result;
         }
         catch (Exception ex)
         {
-            ReleaseLeases(leases);
-            LogRequest(req, ex is S3Exception s3 ? s3.Error?.Code.ToString() ?? "S3Error" : ex.GetType().Name, started);
+            rt?.MarkException(ex, S3ServerTelemetryNames.StageInternal);
+            rt?.Complete(ex);
             throw;
         }
-
-        LogRequest(req, result.StatusCode.ToString(CultureInfo.InvariantCulture), started);
-
-        // Concurrency leases stay held until the host finishes streaming and disposes the response body.
-        if (result.BodyStream != null && result.BodyStream != Stream.Null &&
-            leases.Exists(lease => lease is RequestLimiter.Lease { HoldsSlot: true }))
-            result.BodyStream = new LeaseReleasingStream(result.BodyStream, leases);
-        else
-            ReleaseLeases(leases);
-        return result;
+        finally
+        {
+            req.EndDispatch();
+        }
     }
 
     private void LogRequest(S3Request req, string outcome, System.Diagnostics.Stopwatch started) =>
@@ -122,125 +141,174 @@ public partial class S3RequestDispatcher
 
     private async Task<S3ServerResponse> DispatchCoreAsync(S3Request req, List<IDisposable> leases, CancellationToken cancellationToken)
     {
-        try
+        RequestTelemetry? rt = RequestTelemetry.Current;
+
+        // 1. If signature validation is deferred, run PreRequestHandler first
+        if (!_Settings.ValidateSignaturesBeforePreRequestHandler && _Settings.PreRequestHandler != null)
         {
-            RequestTelemetry? rt = RequestTelemetry.Current;
-
-            // 1. If signature validation is deferred, run PreRequestHandler first
-            if (!_Settings.ValidateSignaturesBeforePreRequestHandler && _Settings.PreRequestHandler != null)
+            S3ServerResponse? preResponse;
+            using (TelemetryStage? preStage = rt?.StartCallback(
+                S3ServerTelemetryNames.StagePreRequestHandler,
+                S3ServerTelemetryNames.StagePreRequestHandler))
             {
-                var preResponse = await _Settings.PreRequestHandler(req).ConfigureAwait(false);
-                if (preResponse != null)
+                try
                 {
-                    if (rt != null)
-                    {
-                        rt.Handler = S3ServerTelemetryNames.HandlerPreRequest;
-                        rt.Complete(preResponse.StatusCode);
-                    }
-
-                    return ApplyStandardResponseHeaders(req, preResponse);
+                    preResponse = await _Settings.PreRequestHandler(req).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    TelemetryStage.Fail(preStage, ex);
+                    throw;
                 }
             }
 
-            // 2. Validate signatures if enabled and not already validated (CORS preflight OPTIONS requests are unsigned by specification)
-            if (_Settings.EnableSignatures && !req.IsSignatureValidated && req.RequestType != S3RequestType.Options)
+            if (preResponse != null)
             {
-                using (var sigStage = rt?.StartStage(S3ServerTelemetryNames.StageSignatureValidation))
+                if (rt != null)
+                {
+                    rt.Handler = S3ServerTelemetryNames.HandlerPreRequest;
+                }
+
+                return ApplyStandardResponseHeaders(req, preResponse);
+            }
+        }
+
+        // 2. Validate signatures if enabled and not already validated (CORS preflight OPTIONS requests are unsigned by specification)
+        if (_Settings.EnableSignatures && !req.IsSignatureValidated && req.RequestType != S3RequestType.Options)
+        {
+            using (var sigStage = rt?.StartStage(S3ServerTelemetryNames.StageSignatureValidation))
+            {
+                try
+                {
+                    await S3RequestAuthenticator.ValidateSignatureAsync(req, _Settings, rt, cancellationToken).ConfigureAwait(false);
+                    req.IsSignatureValidated = true;
+                }
+                catch (Exception ex)
+                {
+                    TelemetryStage.Fail(sigStage, ex);
+                    throw;
+                }
+            }
+        }
+
+        // 3. If ValidateSignaturesBeforePreRequestHandler is true, run PreRequestHandler after signature validation
+        if (_Settings.ValidateSignaturesBeforePreRequestHandler && _Settings.PreRequestHandler != null)
+        {
+            S3ServerResponse? preResponse;
+            using (TelemetryStage? preStage = rt?.StartCallback(
+                S3ServerTelemetryNames.StagePreRequestHandler,
+                S3ServerTelemetryNames.StagePreRequestHandler))
+            {
+                try
+                {
+                    preResponse = await _Settings.PreRequestHandler(req).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    TelemetryStage.Fail(preStage, ex);
+                    throw;
+                }
+            }
+
+            if (preResponse != null)
+            {
+                if (rt != null)
+                {
+                    rt.Handler = S3ServerTelemetryNames.HandlerPreRequest;
+                }
+
+                return ApplyStandardResponseHeaders(req, preResponse);
+            }
+        }
+
+        // 4. AuthenticatedRequestHandler hook
+        if (_Settings.AuthenticatedRequestHandler != null)
+        {
+            S3ServerResponse? authResponse;
+            using (TelemetryStage? authStage = rt?.StartCallback(
+                S3ServerTelemetryNames.StageAuthenticatedRequestHandler,
+                S3ServerTelemetryNames.StageAuthenticatedRequestHandler))
+            {
+                try
+                {
+                    authResponse = await _Settings.AuthenticatedRequestHandler(req).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    TelemetryStage.Fail(authStage, ex);
+                    throw;
+                }
+            }
+
+            if (authResponse != null)
+            {
+                if (rt != null)
+                {
+                    rt.Handler = S3ServerTelemetryNames.HandlerAuthenticatedRequest;
+                }
+
+                return ApplyStandardResponseHeaders(req, authResponse);
+            }
+        }
+
+        var objectResources = new List<(string Bucket, string Key)>();
+        bool stagesObjectCommit = req.RequestType == S3RequestType.ObjectWrite ||
+            req.RequestType == S3RequestType.ObjectCompleteMultipartUpload;
+        if (!stagesObjectCommit && !string.IsNullOrEmpty(req.Bucket) && !string.IsNullOrEmpty(req.Key))
+            objectResources.Add((req.Bucket!, req.Key!));
+        if (!string.IsNullOrEmpty(req.CopySourceBucket) && !string.IsNullOrEmpty(req.CopySourceKey))
+            objectResources.Add((req.CopySourceBucket!, req.CopySourceKey!));
+        using IDisposable objectLease = await _KeyLocks.AcquireManyAsync(objectResources, cancellationToken).ConfigureAwait(false);
+
+        await AuthorizeAsync(req, cancellationToken).ConfigureAwait(false);
+
+        if (_Settings.EnableSignatures)
+            leases.Add(_RequestLimiter.AcquireAuthenticatedClient(req, cancellationToken));
+
+        S3ServerResponse response;
+        try
+        {
+            if (rt != null)
+                rt.Handler = S3ServerTelemetryNames.HandlerCallback;
+            response = await InternalDispatchAsync(req, rt, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            rt?.MarkException(ex, S3ServerTelemetryNames.StageCallback);
+            throw;
+        }
+
+        try
+        {
+            ApplyStandardResponseHeaders(req, response);
+
+            // Check post-request hook
+            if (_Settings.PostRequestHandler != null)
+            {
+                using (TelemetryStage? postStage = rt?.StartCallback(
+                    S3ServerTelemetryNames.StagePostRequestHandler,
+                    S3ServerTelemetryNames.StagePostRequestHandler))
                 {
                     try
                     {
-                        await S3RequestAuthenticator.ValidateSignatureAsync(req, _Settings, rt, cancellationToken).ConfigureAwait(false);
-                        req.IsSignatureValidated = true;
+                        await _Settings.PostRequestHandler(req, response).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
-                        TelemetryStage.Fail(sigStage, ex);
+                        TelemetryStage.Fail(postStage, ex);
                         throw;
                     }
                 }
             }
-
-            // 3. If ValidateSignaturesBeforePreRequestHandler is true, run PreRequestHandler after signature validation
-            if (_Settings.ValidateSignaturesBeforePreRequestHandler && _Settings.PreRequestHandler != null)
-            {
-                var preResponse = await _Settings.PreRequestHandler(req).ConfigureAwait(false);
-                if (preResponse != null)
-                {
-                    if (rt != null)
-                    {
-                        rt.Handler = S3ServerTelemetryNames.HandlerPreRequest;
-                        rt.Complete(preResponse.StatusCode);
-                    }
-
-                    return ApplyStandardResponseHeaders(req, preResponse);
-                }
-            }
-
-            // 4. AuthenticatedRequestHandler hook
-            if (_Settings.AuthenticatedRequestHandler != null)
-            {
-                var authResponse = await _Settings.AuthenticatedRequestHandler(req).ConfigureAwait(false);
-                if (authResponse != null)
-                {
-                    if (rt != null)
-                    {
-                        rt.Handler = S3ServerTelemetryNames.HandlerAuthenticatedRequest;
-                        rt.Complete(authResponse.StatusCode);
-                    }
-
-                    return ApplyStandardResponseHeaders(req, authResponse);
-                }
-            }
-
-            var objectResources = new List<(string Bucket, string Key)>();
-            bool stagesObjectCommit = req.RequestType == S3RequestType.ObjectWrite ||
-                req.RequestType == S3RequestType.ObjectCompleteMultipartUpload;
-            if (!stagesObjectCommit && !string.IsNullOrEmpty(req.Bucket) && !string.IsNullOrEmpty(req.Key))
-                objectResources.Add((req.Bucket!, req.Key!));
-            if (!string.IsNullOrEmpty(req.CopySourceBucket) && !string.IsNullOrEmpty(req.CopySourceKey))
-                objectResources.Add((req.CopySourceBucket!, req.CopySourceKey!));
-            using IDisposable objectLease = await _KeyLocks.AcquireManyAsync(objectResources, cancellationToken).ConfigureAwait(false);
-
-            await AuthorizeAsync(req, cancellationToken).ConfigureAwait(false);
-
-            if (_Settings.EnableSignatures)
-                leases.Add(_RequestLimiter.AcquireAuthenticatedClient(req, cancellationToken));
-
-            S3ServerResponse response;
-            try
-            {
-                response = await InternalDispatchAsync(req, rt, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                rt?.MarkException(ex, S3ServerTelemetryNames.StageCallback);
-                throw;
-            }
-
-            try
-            {
-                ApplyStandardResponseHeaders(req, response);
-
-                // Check post-request hook
-                if (_Settings.PostRequestHandler != null)
-                {
-                    await _Settings.PostRequestHandler(req, response).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex)
-            {
-                response.Dispose();
-                rt?.MarkException(ex, S3ServerTelemetryNames.StageCallback);
-                throw;
-            }
-
-            rt?.Complete(response.StatusCode);
-            return response;
         }
-        finally
+        catch (Exception ex)
         {
-            RequestTelemetry.Current = null;
+            response.Dispose();
+            rt?.MarkException(ex, S3ServerTelemetryNames.StageCallback);
+            throw;
         }
+
+        return response;
     }
 
     private S3ServerResponse ApplyStandardResponseHeaders(S3Request req, S3ServerResponse response)
@@ -281,225 +349,26 @@ public partial class S3RequestDispatcher
         return response;
     }
 
-    private async Task<S3ServerResponse> InternalDispatchAsync(S3Request req, RequestTelemetry? rt, CancellationToken cancellationToken)
-    {
-        using var callbackStage = rt?.StartCallback(req.RequestType.ToString());
-        switch (req.RequestType)
-            {
-                #region Service
-
-                case S3RequestType.ServiceExists:
-                    return CreateEmptyResponse(200, ("x-amz-bucket-region", "us-east-1"));
-
-                case S3RequestType.ListBuckets:
-                    var buckets = await RequireStorageService(_Backend.ListBucketsService, nameof(IS3StorageBackend.ListBucketsService)).ListBucketsAsync(req, cancellationToken).ConfigureAwait(false);
-                    if (_Settings.EnableSignatures && req.Principal is { IsAnonymous: false } listPrincipal)
-                    {
-                        var owned = new List<Bucket>();
-                        foreach (Bucket bucket in buckets.Buckets?.BucketList ?? new List<Bucket>())
-                        {
-                            if (await _Authorizer.IsBucketOwnerAsync(bucket.Name, listPrincipal, cancellationToken).ConfigureAwait(false))
-                                owned.Add(bucket);
-                        }
-                        buckets = new ListAllMyBucketsResult(S3AclPolicyBuilder.CreateOwner(listPrincipal.AccessKey!), new Buckets(owned));
-                    }
-                    return CreateXmlResponse(200, buckets);
-
-                #endregion
-
-                #region Bucket
-
-                case S3RequestType.BucketExists:
-                    return await HandleBucketExistsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketWrite:
-                    return await HandleBucketWriteAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadObjectLock:
-                    return await HandleBucketReadObjectLockAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketWriteObjectLock:
-                    return await HandleBucketWriteObjectLockAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketDelete:
-                    return await HandleBucketDeleteAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketRead:
-                    return await HandleBucketReadAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadLocation:
-                    return await HandleBucketReadLocationAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadVersions:
-                    return await HandleBucketReadVersionsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadMultipartUploads:
-                    return await HandleBucketReadMultipartUploadsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadAcl:
-                    return await HandleBucketReadAclAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketWriteAcl:
-                    return await HandleBucketWriteAclAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketDeleteAcl:
-                    return await HandleBucketDeleteAclAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadTags:
-                    return await HandleBucketReadTagsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketWriteTags:
-                    return await HandleBucketWriteTagsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketDeleteTags:
-                    return await HandleBucketDeleteTagsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadVersioning:
-                    return await HandleBucketReadVersioningAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketWriteVersioning:
-                    return await HandleBucketWriteVersioningAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadWebsite:
-                    return await HandleBucketReadWebsiteAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketWriteWebsite:
-                    return await HandleBucketWriteWebsiteAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketDeleteWebsite:
-                    return await HandleBucketDeleteWebsiteAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketReadLogging:
-                    return await HandleBucketReadLoggingAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.BucketWriteLogging:
-                    return await HandleBucketWriteLoggingAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                #endregion
-
-                #region Object
-
-                case S3RequestType.ObjectExists:
-                    return await HandleObjectExistsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectRead:
-                    return await HandleObjectReadAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectReadRange:
-                    return await HandleObjectReadRangeAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectWrite:
-                    return await HandleObjectWriteAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectCopy:
-                    return await HandleObjectCopyAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectDelete:
-                    return await HandleObjectDeleteAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectDeleteMultiple:
-                    return await HandleObjectDeleteMultipleAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectDeleteAcl:
-                    return await HandleObjectDeleteAclAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectReadLegalHold:
-                    return await HandleObjectReadLegalHoldAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectWriteLegalHold:
-                    return await HandleObjectWriteLegalHoldAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectReadRetention:
-                    return await HandleObjectReadRetentionAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectWriteRetention:
-                    return await HandleObjectWriteRetentionAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectRestore:
-                    return await HandleObjectRestoreAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectSelectContent:
-                    throw new S3Exception(new Error(ErrorCode.NotImplemented,
-                        "SelectObjectContent is not supported."));
-
-                #endregion
-
-                #region Multipart-Uploads
-
-                case S3RequestType.ObjectCreateMultipartUpload:
-                    return await HandleObjectCreateMultipartUploadAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectUploadPart:
-                    return await HandleObjectUploadPartAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectUploadPartCopy:
-                    return await HandleObjectUploadPartCopyAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectCompleteMultipartUpload:
-                    return await HandleObjectCompleteMultipartUploadAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectAbortMultipartUpload:
-                    return await HandleObjectAbortMultipartUploadAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectReadParts:
-                    return await HandleObjectReadPartsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                #endregion
-
-                #region Tags-and-Acl
-
-                case S3RequestType.ObjectReadTags:
-                    return await HandleObjectReadTagsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectWriteTags:
-                    return await HandleObjectWriteTagsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectDeleteTags:
-                    return await HandleObjectDeleteTagsAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectReadAcl:
-                    return await HandleObjectReadAclAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                case S3RequestType.ObjectWriteAcl:
-                    return await HandleObjectWriteAclAsync(req, rt, cancellationToken).ConfigureAwait(false);
-
-                #endregion
-
-                case S3RequestType.Options:
-                    return CreateEmptyResponse(200);
-
-                case S3RequestType.Unsupported:
-                    if (_Settings.DefaultRequestHandler != null)
-                    {
-                        var customResponse = await _Settings.DefaultRequestHandler(req).ConfigureAwait(false);
-                        if (customResponse != null) return customResponse;
-                    }
-                    throw new S3Exception(new Error(ErrorCode.NotImplemented,
-                        "The requested sub-resource is not supported."));
-
-                default:
-                    if (_Settings.DefaultRequestHandler != null)
-                    {
-                        var defaultResponse = await _Settings.DefaultRequestHandler(req).ConfigureAwait(false);
-                        if (defaultResponse != null) return defaultResponse;
-                    }
-                    throw new S3Exception(new Error(ErrorCode.InvalidRequest));
-
-            }
-    }
-
     private static T RequireStorageService<T>(T? service, string operation) where T : class =>
         service ?? throw new S3Exception(new Error(ErrorCode.NotImplemented,
             $"The storage backend does not support {operation}."));
 
     private bool SupportsMultipartChecksums => _Backend.MultipartChecksums != null;
 
-    private IS3MultipartChecksumBackend RequireMultipartChecksums() =>
-        _Backend.MultipartChecksums ??
+    private IS3MultipartChecksumBackend RequireMultipartChecksums()
+    {
+        IS3MultipartChecksumBackend? backend = _Backend.MultipartChecksums;
+        if (backend != null)
+            return backend;
         throw new S3Exception(new Error(ErrorCode.NotImplemented, "Multipart checksums are not supported by this backend."));
+    }
 
-    private IS3ObjectLockBackend RequireObjectLock() =>
-        _Backend.ObjectLock ??
+    private IS3ObjectLockBackend RequireObjectLock()
+    {
+        IS3ObjectLockBackend? backend = _Backend.ObjectLock;
+        if (backend != null)
+            return backend;
         throw new S3Exception(new Error(ErrorCode.NotImplemented, "Object Lock is not supported by this backend."));
-
+    }
 }
+

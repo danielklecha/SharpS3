@@ -29,7 +29,7 @@ internal sealed class ObjectMetadataOperations : IS3ObjectMetadataOperationProvi
     }
 
     private static bool IsLatest(StoredObject stored, ObjectVersionEntry version) =>
-        stored.Versions.Count > 0 && ReferenceEquals(stored.Versions[0], version);
+        ReferenceEquals(stored.Versions[0], version);
 
     /// <inheritdoc />
     public Task<Tagging> GetObjectTagsAsync(string bucket, string key, string? versionId = null, CancellationToken cancellationToken = default)

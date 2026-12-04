@@ -17,7 +17,8 @@ using SharpS3.Protocol;
 using SharpS3.Storage;
 using SharpS3.Streams;
 
-internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvider
+internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvider,
+    IS3GetBucketPolicyService, IS3PutBucketPolicyService, IS3DeleteBucketPolicyService
 {
     private readonly FileSystemProviderContext _Context;
 
@@ -108,5 +109,24 @@ internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvi
     {
         string path = _Context.EnsureBucketExists(bucket);
         await _Context.UpdateBucketMetaAsync(path, metadata => metadata.Logging = logging, cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<string> GetBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+    {
+        string path = _Context.EnsureBucketExists(bucket);
+        var metadata = _Context.ReadBucketMeta(path);
+        return Task.FromResult(metadata.Policy ?? string.Empty);
+    }
+
+    public async Task PutBucketPolicyAsync(string bucket, string policy, CancellationToken cancellationToken = default)
+    {
+        string path = _Context.EnsureBucketExists(bucket);
+        await _Context.UpdateBucketMetaAsync(path, metadata => metadata.Policy = policy, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task DeleteBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+    {
+        string path = _Context.EnsureBucketExists(bucket);
+        await _Context.UpdateBucketMetaAsync(path, metadata => metadata.Policy = null, cancellationToken).ConfigureAwait(false);
     }
 }

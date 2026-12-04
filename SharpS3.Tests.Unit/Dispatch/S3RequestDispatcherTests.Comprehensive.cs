@@ -69,6 +69,7 @@ public partial class S3RequestDispatcherTests
         public string? AccessKey => null;
         public S3SignatureVersion SignatureVersion => S3SignatureVersion.Unknown;
         public object? Metadata { get; set; }
+        public void Dispose() { }
         public IReadOnlyDictionary<string, string[]> Headers => new Dictionary<string, string[]>();
         public IReadOnlyDictionary<string, string> QueryParameters => new Dictionary<string, string>();
         public Stream BodyStream => Stream.Null;
@@ -158,6 +159,7 @@ public partial class S3RequestDispatcherTests
 
             var dispatcher = new S3RequestDispatcher(backend, settings);
             var req = BuildComprehensiveRequest("GET", "/");
+            req.Telemetry = rtAuth;
             var resp = await dispatcher.DispatchAsync(req);
 
             authRun.Should().BeTrue();
@@ -185,6 +187,7 @@ public partial class S3RequestDispatcherTests
 
             var dispatcher = new S3RequestDispatcher(backend, settings);
             var req = BuildComprehensiveRequest("GET", "/");
+            req.Telemetry = rtPre;
             var resp = await dispatcher.DispatchAsync(req);
 
             preRun.Should().BeTrue();
@@ -213,6 +216,7 @@ public partial class S3RequestDispatcherTests
 
             var dispatcher = new S3RequestDispatcher(backend, settings);
             var req = BuildComprehensiveRequest("GET", "/");
+            req.Telemetry = rtPrePostSig;
             var resp = await dispatcher.DispatchAsync(req);
 
             preRun.Should().BeTrue();
@@ -229,7 +233,7 @@ public partial class S3RequestDispatcherTests
     public async Task CORS_And_Standard_Headers_Emitted()
     {
         var backend = new InMemoryStorageBackend();
-        var settings = new SharpS3Settings { EnableSignatures = false, EmitCorsHeaders = true  };
+        var settings = new SharpS3Settings { EnableSignatures = false, EmitCorsHeaders = true };
         var dispatcher = new S3RequestDispatcher(backend, settings);
 
         var headers = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)

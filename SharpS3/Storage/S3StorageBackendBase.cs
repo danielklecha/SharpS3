@@ -62,6 +62,12 @@ public abstract class S3StorageBackendBase : IS3StorageBackend
     /// <inheritdoc />
     public virtual IS3SetBucketLoggingService? SetBucketLoggingService => null;
     /// <inheritdoc />
+    public virtual IS3GetBucketPolicyService? GetBucketPolicyService => null;
+    /// <inheritdoc />
+    public virtual IS3PutBucketPolicyService? PutBucketPolicyService => null;
+    /// <inheritdoc />
+    public virtual IS3DeleteBucketPolicyService? DeleteBucketPolicyService => null;
+    /// <inheritdoc />
     public virtual IS3GetObjectMetadataService? GetObjectMetadataService => null;
     /// <inheritdoc />
     public virtual IS3GetObjectService? GetObjectService => null;

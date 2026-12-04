@@ -170,10 +170,7 @@ public class TelemetryTests
         // AsyncLocal scope
         RequestTelemetry.StartCurrentStage("DetachedStage").Should().BeNull();
         RequestTelemetry.Current = req;
-        using (var currentStage = RequestTelemetry.StartCurrentStage("AttachedStage"))
-        {
-            currentStage.Should().NotBeNull();
-        }
+        RequestTelemetry.StartCurrentStage("AttachedAfterCompletion").Should().BeNull();
         RequestTelemetry.Current = null;
     }
 

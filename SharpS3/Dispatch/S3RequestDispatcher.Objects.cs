@@ -221,6 +221,14 @@ public partial class S3RequestDispatcher
             throw new S3Exception(new Error(ErrorCode.InvalidRequest));
         ValidateNewObjectAclHeaders(req);
 
+        // Evaluate destination conditional headers for CopyObject (If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since)
+        if (req.IfMatch != null || req.IfNoneMatch != null || req.IfModifiedSince != null || req.IfUnmodifiedSince != null)
+        {
+            var destMeta = await RequireStorageService(_Backend.GetObjectMetadataService, nameof(IS3StorageBackend.GetObjectMetadataService)).GetObjectMetadataAsync(req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false);
+            if (destMeta != null)
+                EvaluateConditionalHeaders(req, destMeta.ETag, destMeta.LastModified, out _);
+        }
+
         if (req.CopySourceIfMatch != null || req.CopySourceIfNoneMatch != null || req.CopySourceIfModifiedSince != null || req.CopySourceIfUnmodifiedSince != null)
         {
             var srcMeta = await RequireStorageService(_Backend.GetObjectMetadataService, nameof(IS3StorageBackend.GetObjectMetadataService)).GetObjectMetadataAsync(req.CopySourceBucket!, req.CopySourceKey!, req.CopySourceVersionId, cancellationToken).ConfigureAwait(false);
@@ -301,6 +309,10 @@ public partial class S3RequestDispatcher
     {
         if (string.IsNullOrEmpty(req.Bucket) || string.IsNullOrEmpty(req.Key))
             throw new S3Exception(new Error(ErrorCode.NoSuchKey));
+        // Evaluate conditional headers for DELETE (If-Match, If-Unmodified-Since)
+        var existingMeta = await RequireStorageService(_Backend.GetObjectMetadataService, nameof(IS3StorageBackend.GetObjectMetadataService)).GetObjectMetadataAsync(req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false);
+        if (existingMeta != null)
+            EvaluateConditionalHeaders(req, existingMeta.ETag, existingMeta.LastModified, out _);
         await RequireStorageService(_Backend.DeleteObjectService, nameof(IS3StorageBackend.DeleteObjectService)).DeleteObjectAsync(req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false);
         return CreateEmptyResponse(204);
     }
@@ -323,7 +335,8 @@ public partial class S3RequestDispatcher
         }
         var deleteResult = await RequireStorageService(_Backend.DeleteMultipleObjectsService, nameof(IS3StorageBackend.DeleteMultipleObjectsService)).DeleteMultipleObjectsAsync(req.Bucket!, deleteRequest, cancellationToken).ConfigureAwait(false);
         rt?.RecordDeleteMultipleResult(deleteResult);
-        string delXml = ResponseSerializationContext.Run(1, false, deleteRequest.Quiet, () => SerializationHelper.SerializeXml(deleteResult, true));
+        bool urlEncodeListing = string.Equals(req.EncodingType, "url", StringComparison.OrdinalIgnoreCase);
+        string delXml = ResponseSerializationContext.Run(1, false, deleteRequest.Quiet, () => SerializationHelper.SerializeXml(deleteResult, true, urlEncodeListing));
         byte[] delBytes = Encoding.UTF8.GetBytes(delXml);
         var delResp = new S3ServerResponse
         {
@@ -342,8 +355,9 @@ public partial class S3RequestDispatcher
         if (_Settings.EnableSignatures && _Backend.SetObjectAclService != null && _Backend.GetObjectAclService != null)
         {
             // Resetting to private keeps the current owner; dropping the ACL would hand the object to the backend default owner.
-            Owner owner = (await _Backend.GetObjectAclService.GetObjectAclAsync(req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false)).Owner
-                ?? PrincipalOwner(req) ?? S3AclPolicyBuilder.CreateOwner("owner");
+            Owner owner = (await _Backend.GetObjectAclService.GetObjectAclAsync(
+                    req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false)).Owner
+                ?? PrincipalOwner(req)!;
             await _Backend.SetObjectAclService.SetObjectAclAsync(req.Bucket!, req.Key!, S3AclPolicyBuilder.CreatePrivate(owner), req.VersionId, cancellationToken).ConfigureAwait(false);
             return CreateEmptyResponse(204);
         }

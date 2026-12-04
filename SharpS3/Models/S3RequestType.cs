@@ -129,6 +129,21 @@ public enum S3RequestType
         [EnumMember(Value = "BucketWriteWebsite")]
         BucketWriteWebsite,
         /// <summary>
+        /// Read a bucket's policy.
+        /// </summary>
+        [EnumMember(Value = "BucketReadPolicy")]
+        BucketReadPolicy,
+        /// <summary>
+        /// Write a bucket's policy.
+        /// </summary>
+        [EnumMember(Value = "BucketWritePolicy")]
+        BucketWritePolicy,
+        /// <summary>
+        /// Delete a bucket's policy.
+        /// </summary>
+        [EnumMember(Value = "BucketDeletePolicy")]
+        BucketDeletePolicy,
+        /// <summary>
         /// Retrieve a list of multipart uploads.
         /// </summary>
         [EnumMember(Value = "BucketReadMultipartUploads")]

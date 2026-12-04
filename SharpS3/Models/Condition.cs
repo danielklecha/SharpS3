@@ -5,6 +5,10 @@ namespace SharpS3.Models
     /// <summary>
     /// Condition that must be met in order to match a routing rule for a bucket website configuration.
     /// </summary>
+    /// <remarks>
+    /// This class is not used in production code. Bucket policy engine not implemented.
+    /// Kept for potential future use or external consumers.
+    /// </remarks>
     [XmlRoot(ElementName = "Condition", IsNullable = true)]
     public class Condition
     {

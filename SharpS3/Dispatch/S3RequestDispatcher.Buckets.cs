@@ -126,7 +126,8 @@ public partial class S3RequestDispatcher
             throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
         var objects = await RequireStorageService(_Backend.ListObjectsService, nameof(IS3StorageBackend.ListObjectsService)).ListObjectsAsync(req.Bucket!, req, cancellationToken).ConfigureAwait(false);
         bool isV2 = req.RetrieveQueryValue("list-type") == "2";
-        string xml = ResponseSerializationContext.Run(isV2 ? 2 : 1, isV2 && !req.FetchOwner, false, () => SerializationHelper.SerializeXml(objects, true));
+        bool urlEncodeListing = string.Equals(req.EncodingType, "url", StringComparison.OrdinalIgnoreCase);
+        string xml = ResponseSerializationContext.Run(isV2 ? 2 : 1, isV2 && !req.FetchOwner, false, () => SerializationHelper.SerializeXml(objects, true, urlEncodeListing));
         byte[] bytes = Encoding.UTF8.GetBytes(xml);
         var bucketReadResp = new S3ServerResponse
         {
@@ -171,7 +172,8 @@ public partial class S3RequestDispatcher
             ListingEnumerationLimit.ThrowIfExceeded(versionCount, versionEnumerationLimit);
         }
         var versions = S3ListingPaginator.PaginateVersions(versionResults, req);
-        return CreateXmlResponse(200, versions);
+        bool urlEncodeListing = string.Equals(req.EncodingType, "url", StringComparison.OrdinalIgnoreCase);
+        return CreateXmlResponse(200, versions, urlEncodeListing);
     }
 
     private async Task<S3ServerResponse> HandleBucketReadMultipartUploadsAsync(S3Request req, RequestTelemetry? rt, CancellationToken cancellationToken)
@@ -193,7 +195,8 @@ public partial class S3RequestDispatcher
             ListingEnumerationLimit.ThrowIfExceeded(uploadResults.Uploads.Count, uploadEnumerationLimit);
         }
         var uploads = S3ListingPaginator.PaginateUploads(uploadResults, req);
-        return CreateXmlResponse(200, uploads);
+        bool urlEncodeListing = string.Equals(req.EncodingType, "url", StringComparison.OrdinalIgnoreCase);
+        return CreateXmlResponse(200, uploads, urlEncodeListing);
     }
 
     private async Task<S3ServerResponse> HandleBucketReadAclAsync(S3Request req, RequestTelemetry? rt, CancellationToken cancellationToken)
@@ -322,5 +325,38 @@ public partial class S3RequestDispatcher
         var bLogStatus = DeserializeXmlPayload<BucketLoggingStatus>(bLogBody);
         await RequireStorageService(_Backend.SetBucketLoggingService, nameof(IS3StorageBackend.SetBucketLoggingService)).SetBucketLoggingAsync(req.Bucket!, bLogStatus, cancellationToken).ConfigureAwait(false);
         return CreateEmptyResponse(200);
+    }
+
+    private async Task<S3ServerResponse> HandleBucketReadPolicyAsync(S3Request req, RequestTelemetry? rt, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(req.Bucket))
+            throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+        string policy = await RequireStorageService(_Backend.GetBucketPolicyService, nameof(IS3StorageBackend.GetBucketPolicyService)).GetBucketPolicyAsync(req.Bucket!, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(policy))
+            throw new S3Exception(new Error(ErrorCode.NoSuchBucketPolicy));
+        var response = CreateEmptyResponse(200);
+        response.ContentType = "application/json";
+        response.BodyStream = new MemoryStream(Encoding.UTF8.GetBytes(policy));
+        response.Headers["Content-Length"] = response.BodyStream.Length.ToString(CultureInfo.InvariantCulture);
+        return response;
+    }
+
+    private async Task<S3ServerResponse> HandleBucketWritePolicyAsync(S3Request req, RequestTelemetry? rt, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(req.Bucket))
+            throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+        string policy = await ReadVerifiedBodyStringAsync(req, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(policy))
+            throw new S3Exception(new Error(ErrorCode.MalformedXML, "The policy is empty."));
+        await RequireStorageService(_Backend.PutBucketPolicyService, nameof(IS3StorageBackend.PutBucketPolicyService)).PutBucketPolicyAsync(req.Bucket!, policy, cancellationToken).ConfigureAwait(false);
+        return CreateEmptyResponse(204);
+    }
+
+    private async Task<S3ServerResponse> HandleBucketDeletePolicyAsync(S3Request req, RequestTelemetry? rt, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(req.Bucket))
+            throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+        await RequireStorageService(_Backend.DeleteBucketPolicyService, nameof(IS3StorageBackend.DeleteBucketPolicyService)).DeleteBucketPolicyAsync(req.Bucket!, cancellationToken).ConfigureAwait(false);
+        return CreateEmptyResponse(204);
     }
 }

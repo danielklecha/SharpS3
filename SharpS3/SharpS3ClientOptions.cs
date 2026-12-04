@@ -38,4 +38,10 @@ public class SharpS3ClientOptions
     /// Request timeout (defaults to 100 seconds).
     /// </summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(100);
+
+    /// <summary>
+    /// Key encoding service for S3 wire protocol.
+    /// Defaults to <see cref="KeyEncodingService"/> which implements AWS S3 compatible encoding.
+    /// </summary>
+    public IKeyEncodingService? KeyEncodingService { get; set; }
 }

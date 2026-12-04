@@ -43,6 +43,64 @@ public partial class SharpS3ClientTests
     }
 
     [TestMethod]
+    public async Task SharpS3Client_RemainingArgumentGuards_AreEnforced()
+    {
+        var (client, _) = CreateMockClient();
+
+        await ShouldThrowAsync<ArgumentNullException>(() => client.GetObjectAclAsync(null!, "key"));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.GetObjectAclAsync("bucket", null!));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectAclAsync(null!, "key", null, new AccessControlPolicy()));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectAclAsync("bucket", null!, null, new AccessControlPolicy()));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectAclAsync("bucket", "key", null, null!));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.GetBucketObjectLockConfigurationAsync(" "));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetBucketObjectLockConfigurationAsync(" ", new ObjectLockConfiguration()));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetBucketObjectLockConfigurationAsync("bucket", null!));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.PutBucketPolicyAsync(" ", "policy"));
+        await ShouldThrowAsync<ArgumentNullException>(() => client.SetObjectLegalHoldAsync("bucket", "key", " ", new LegalHold("ON")));
+    }
+
+    [TestMethod]
+    public async Task SharpS3Client_CustomEncodingAndRawNonDefaultPort_AreSupported()
+    {
+        var handler = new MockHttpMessageHandler();
+        var options = new SharpS3ClientOptions
+        {
+            Endpoint = new Uri("http://localhost:8765"),
+            ForcePathStyle = false,
+            AccessKey = "access",
+            SecretKey = "secret",
+            KeyEncodingService = new RecordingKeyEncodingService()
+        };
+        using var client = new SharpS3Client(options, new HttpClient(handler));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://localhost:8765/prefix");
+
+        await client.HeadObjectAsync("bucket", "key");
+        await client.SendSignedRawAsync(request);
+        using var missingUri = new HttpRequestMessage();
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => client.SendSignedRawAsync(missingUri));
+
+        request.Headers.Host.Should().Be("localhost:8765");
+        ((RecordingKeyEncodingService)options.KeyEncodingService).Calls.Should().BeGreaterThan(0);
+    }
+
+    private sealed class RecordingKeyEncodingService : IKeyEncodingService
+    {
+        internal int Calls { get; private set; }
+
+        public string DecodeKeyFromTransport(string transportPath) => transportPath;
+
+        public string EncodeKeyForWire(string key)
+        {
+            Calls++;
+            return Uri.EscapeDataString(key);
+        }
+
+        public string DecodeCopySourceKey(string transportDecodedKey) => transportDecodedKey;
+
+        public string CanonicalizeKeyForSigning(string internalKey) => internalKey;
+    }
+
+    [TestMethod]
     public async Task SharpS3Client_ArgumentValidation_GuardClauses()
     {
         var (client, _) = CreateMockClient();

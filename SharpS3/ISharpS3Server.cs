@@ -1,5 +1,6 @@
 namespace SharpS3;
 
+using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
@@ -11,7 +12,8 @@ using SharpS3.Protocol;
 /// Transport-agnostic S3 protocol engine interface.
 /// Operates entirely on raw HTTP metadata and System.IO.Stream with zero dependency on any web server.
 /// </summary>
-public interface ISharpS3Server
+/// <remarks>The host owns the server and must dispose it during shutdown.</remarks>
+public interface ISharpS3Server : IDisposable
 {
     /// <summary>
     /// Parses an incoming HTTP request of any method into a strongly-typed S3 request model.

@@ -36,8 +36,11 @@ namespace SharpS3
             ActivitySource? source = request.Telemetry.Source;
             if (source != null && request.Activity != null)
             {
-                // Parent implicitly on Activity.Current so Stop restores it; fall back to the request span if the flow lost it.
-                if (Activity.Current != null)
+                // A caller's ambient span may be a parent of the request, rather than a child of it.
+                Activity? current = Activity.Current;
+                while (current != null && current != request.Activity)
+                    current = current.Parent;
+                if (current != null)
                     _Activity = source.StartActivity(spanName, ActivityKind.Internal);
                 else
                     _Activity = source.StartActivity(spanName, ActivityKind.Internal, request.Activity.Context);
@@ -72,9 +75,7 @@ namespace SharpS3
                 {
                     stage._Exception = e;
 
-                    // PostRequestHandler runs after the response is sent, so its failure must not rewrite the request's outcome.
-                    if (stage._Stage != S3ServerTelemetryNames.StagePostRequestHandler)
-                        stage._Request.MarkException(e, stage._Stage);
+                    stage._Request.MarkException(e, stage._Stage);
                 }
             }
             catch (Exception)
@@ -116,22 +117,32 @@ namespace SharpS3
                 bool failed = _Exception != null;
                 S3ServerTelemetry telemetry = _Request.Telemetry;
 
-                telemetry.RecordStage(_Stage, failed ? S3ServerTelemetryNames.OutcomeError : S3ServerTelemetryNames.OutcomeSuccess, seconds);
-
-                string? errorType = failed ? S3ServerTelemetry.ErrorTypeOf(_Exception!) : null;
-                bool serverFault = failed && (!(_Exception is S3Exception s3e) || s3e.HttpStatusCode >= 500);
-
-                if (_Callback != null)
+                lock (_Request.SynchronizationRoot)
                 {
-                    string outcome = S3ServerTelemetryNames.OutcomeSuccess;
-                    if (failed) outcome = (_Exception is S3Exception) ? S3ServerTelemetryNames.OutcomeS3Error : S3ServerTelemetryNames.OutcomeException;
-                    telemetry.RecordCallback(_Callback, outcome, errorType, seconds);
+                    if (!_Request.IsCompleted)
+                    {
+                        telemetry.RecordStage(_Stage, failed ? S3ServerTelemetryNames.OutcomeError : S3ServerTelemetryNames.OutcomeSuccess, seconds);
+                        if (_Stage == S3ServerTelemetryNames.StageSignatureValidation)
+                            telemetry.RecordSignature(_Request.SignatureVersion,
+                                _Request.SignatureOutcome ?? (failed ? S3ServerTelemetryNames.OutcomeError : S3ServerTelemetryNames.OutcomeValid),
+                                seconds);
+
+                        if (_Callback != null)
+                        {
+                            string? errorType = failed ? S3ServerTelemetry.ErrorTypeOf(_Exception!) : null;
+                            string outcome = S3ServerTelemetryNames.OutcomeSuccess;
+                            if (failed) outcome = (_Exception is S3Exception) ? S3ServerTelemetryNames.OutcomeS3Error : S3ServerTelemetryNames.OutcomeException;
+                            telemetry.RecordCallback(_Callback, outcome, errorType, seconds);
+                        }
+                    }
                 }
 
                 if (_Activity != null)
                 {
                     if (failed)
                     {
+                        string? errorType = S3ServerTelemetry.ErrorTypeOf(_Exception);
+                        bool serverFault = !(_Exception is S3Exception s3e) || s3e.HttpStatusCode >= 500;
                         _Activity.SetTag(S3ServerTelemetryNames.AttributeErrorType, errorType);
 
                         if (serverFault)

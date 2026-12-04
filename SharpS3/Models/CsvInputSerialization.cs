@@ -6,6 +6,10 @@ namespace SharpS3.Models
     /// <summary>
     /// CSV input serialization.
     /// </summary>
+    /// <remarks>
+    /// This class is not used in production code. SelectObjectContent not implemented.
+    /// Kept for potential future use or external consumers.
+    /// </remarks>
     [XmlRoot(ElementName = "CSV")]
     public class CsvInputSerialization
     {

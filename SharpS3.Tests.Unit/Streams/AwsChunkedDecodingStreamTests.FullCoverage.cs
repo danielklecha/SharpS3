@@ -1143,6 +1143,7 @@ public partial class AwsChunkedDecodingStreamTests
                 new SharpS3Settings()
             );
 
+            req.Telemetry = rt;
             Func<Task> act = async () => await dispatcher.DispatchAsync(req);
             var ex = await act.Should().ThrowAsync<S3Exception>();
             ex.Which.Error.Code.Should().Be(ErrorCode.BadDigest);
@@ -1198,6 +1199,7 @@ public partial class AwsChunkedDecodingStreamTests
                 new SharpS3Settings()
             );
             req.RequestType = S3RequestType.ObjectDeleteMultiple;
+            req.Telemetry = rt;
 
             var resp = await dispatcher.DispatchAsync(req);
             resp.StatusCode.Should().Be(200);
@@ -1334,6 +1336,7 @@ public partial class AwsChunkedDecodingStreamTests
                     new MemoryStream(partBytes),
                     new SharpS3Settings()
                 );
+                badMd5Req2.Telemetry = rt;
                 var actBadMd5_2 = async () => await dispatcher.DispatchAsync(badMd5Req2);
                 (await actBadMd5_2.Should().ThrowAsync<S3Exception>())
                     .Which.Error!.Code.Should().Be(ErrorCode.BadDigest);

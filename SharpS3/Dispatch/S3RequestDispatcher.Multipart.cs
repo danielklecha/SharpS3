@@ -83,6 +83,11 @@ public partial class S3RequestDispatcher
             throw new S3Exception(new Error(ErrorCode.InvalidRequest));
         if (req.PartNumber < 1 || req.PartNumber > 10000)
             throw new S3Exception(new Error(ErrorCode.InvalidArgument, "Part number must be an integer between 1 and 10000."));
+        
+        // Note: UploadPart conditional headers (If-Match, If-None-Match) are not standard for part uploads.
+        // Each part gets its own ETag on completion. Conditional headers on CompleteMultipartUpload
+        // apply to the final object, which is evaluated during completion.
+
         long partLength = req.DecodedContentLength ?? 0;
         bool hasExpectedPartLength = req.DecodedContentLength.HasValue;
         if (partLength <= 0 && !req.Chunked)
@@ -134,6 +139,15 @@ public partial class S3RequestDispatcher
             throw new S3Exception(new Error(ErrorCode.InvalidRequest));
         if (req.PartNumber < 1 || req.PartNumber > 10000)
             throw new S3Exception(new Error(ErrorCode.InvalidArgument, "Part number must be an integer between 1 and 10000."));
+        
+        // Evaluate copy-source conditional headers for UploadPartCopy
+        if (req.CopySourceIfMatch != null || req.CopySourceIfNoneMatch != null || req.CopySourceIfModifiedSince != null || req.CopySourceIfUnmodifiedSince != null)
+        {
+            var srcMeta = await RequireStorageService(_Backend.GetObjectMetadataService, nameof(IS3StorageBackend.GetObjectMetadataService)).GetObjectMetadataAsync(req.CopySourceBucket!, req.CopySourceKey!, req.CopySourceVersionId, cancellationToken).ConfigureAwait(false);
+            if (srcMeta != null)
+                EvaluateCopySourceConditionalHeaders(req, srcMeta.ETag, srcMeta.LastModified);
+        }
+
         var copyPartResult = SupportsMultipartChecksums
             ? await RequireMultipartChecksums().UploadChecksumPartCopyAsync(
             req.CopySourceBucket!, req.CopySourceKey!, req.Bucket!, req.Key!, req.UploadId!, req.PartNumber,
@@ -171,6 +185,16 @@ public partial class S3RequestDispatcher
                 throw new S3Exception(new Error(ErrorCode.InvalidArgument, "Invalid multipart object size."));
             objectSize = parsedSize;
         }
+        
+        // Evaluate conditional headers for CompleteMultipartUpload (If-Match, If-None-Match)
+        // These apply to the final object being created. Check if an object with the same key already exists.
+        if (req.IfMatch != null || req.IfNoneMatch != null || req.IfModifiedSince != null || req.IfUnmodifiedSince != null)
+        {
+            var existingMeta = await RequireStorageService(_Backend.GetObjectMetadataService, nameof(IS3StorageBackend.GetObjectMetadataService)).GetObjectMetadataAsync(req.Bucket!, req.Key!, req.VersionId, cancellationToken).ConfigureAwait(false);
+            if (existingMeta != null)
+                EvaluateConditionalHeaders(req, existingMeta.ETag, existingMeta.LastModified, out _);
+        }
+        
         using IDisposable completeKeyLock = await _KeyLocks.AcquireAsync(req.Bucket!, req.Key!, cancellationToken).ConfigureAwait(false);
         var completeResult = SupportsMultipartChecksums
             ? await RequireMultipartChecksums().CompleteChecksumMultipartUploadAsync(req.Bucket!, req.Key!, req.UploadId!, completeRequest, expectedChecksum, completeType, objectSize, cancellationToken).ConfigureAwait(false)

@@ -14,7 +14,8 @@ using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Storage;
 
-internal sealed class BucketOperations : IS3BucketOperationProvider, IS3StorageBackendListingLimits
+internal sealed class BucketOperations : IS3BucketOperationProvider, IS3StorageBackendListingLimits,
+    IS3GetBucketPolicyService, IS3PutBucketPolicyService, IS3DeleteBucketPolicyService
 {
     private readonly InMemoryProviderContext _Context;
 
@@ -113,10 +114,9 @@ internal sealed class BucketOperations : IS3BucketOperationProvider, IS3StorageB
         };
 
         long entryCount = 0;
-        foreach (var u in _Context._Uploads.Values)
+        foreach (var u in _Context._Uploads.Values.Where(
+                     upload => string.Equals(upload.Bucket, bucket, StringComparison.Ordinal)))
         {
-            if (!string.Equals(u.Bucket, bucket, StringComparison.Ordinal))
-                continue;
             ListingEnumerationLimit.ThrowIfExceeded(++entryCount, maxEntries);
             r.Uploads.Add(new Upload
             {
@@ -165,10 +165,12 @@ internal sealed class BucketOperations : IS3BucketOperationProvider, IS3StorageB
         string? last = null;
         var seenPrefixes = new HashSet<string>(StringComparer.Ordinal);
 
-        foreach (string key in b.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).OrderBy(k => k, StringComparer.Ordinal))
+        foreach (var pair in b
+                     .Where(entry => entry.Key.StartsWith(prefix, StringComparison.Ordinal))
+                     .OrderBy(entry => entry.Key, StringComparer.Ordinal))
         {
-            if (!b.TryGetValue(key, out var o))
-                continue;
+            string key = pair.Key;
+            StoredObject o = pair.Value;
             ObjectVersionEntry? latestVersion;
             lock (o.SyncRoot)
                 latestVersion = o.Versions.FirstOrDefault();
@@ -287,5 +289,28 @@ internal sealed class BucketOperations : IS3BucketOperationProvider, IS3StorageB
             .ToList();
 
         return Task.FromResult(r);
+    }
+
+    /// <inheritdoc />
+    public Task<string> GetBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+    {
+        var meta = _Context.GetBucketMeta(bucket);
+        return Task.FromResult(meta.Policy ?? string.Empty);
+    }
+
+    /// <inheritdoc />
+    public Task PutBucketPolicyAsync(string bucket, string policy, CancellationToken cancellationToken = default)
+    {
+        var meta = _Context.GetBucketMeta(bucket);
+        meta.Policy = policy;
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task DeleteBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+    {
+        var meta = _Context.GetBucketMeta(bucket);
+        meta.Policy = null;
+        return Task.CompletedTask;
     }
 }

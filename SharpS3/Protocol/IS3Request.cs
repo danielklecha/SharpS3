@@ -1,5 +1,6 @@
 namespace SharpS3.Protocol;
 
+using System;
 using System.IO;
 using System.Collections.Generic;
 using SharpS3.Models;
@@ -7,7 +8,11 @@ using SharpS3.Models;
 /// <summary>
 /// Base interface for all typed S3 requests.
 /// </summary>
-public interface IS3Request
+/// <remarks>
+/// A request cannot be dispatched concurrently. Dispatch a received request once, or dispose it when
+/// it will not be dispatched so request telemetry and other per-request state can be completed.
+/// </remarks>
+public interface IS3Request : IDisposable
 {
     /// <summary>
     /// Unique identifier for this request.

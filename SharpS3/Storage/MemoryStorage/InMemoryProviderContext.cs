@@ -154,6 +154,25 @@ internal sealed class InMemoryProviderContext
         return b;
     }
 
+    internal StoredBucketMeta GetBucketMeta(string bucket)
+    {
+        if (string.IsNullOrEmpty(bucket) || !_BucketMeta.TryGetValue(bucket, out var meta))
+            throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+        return meta;
+    }
+
+    internal void EnsureBucketIsCurrent(string bucket, ConcurrentDictionary<string, StoredObject> expected)
+    {
+        if (!ReferenceEquals(GetBucket(bucket), expected))
+            throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+    }
+
+    internal void EnsureUploadIsCurrent(string uploadId, StoredUpload expected)
+    {
+        if (!_Uploads.TryGetValue(uploadId, out var current) || !ReferenceEquals(current, expected))
+            throw new S3Exception(new Error(ErrorCode.NoSuchUpload));
+    }
+
     internal void ApplyObjectLock(string bucket, ObjectVersionEntry version, LegalHold? hold, Retention? retention)
     {
         var config = _BucketMeta.TryGetValue(bucket, out var meta) ? meta.ObjectLock : null;

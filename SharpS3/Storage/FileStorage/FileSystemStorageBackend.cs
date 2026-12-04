@@ -95,6 +95,7 @@ public partial class FileSystemStorageBackend : IS3StorageBackend
     /// Defaults to null, in which case <see cref="File.Delete(string)"/> is used.
     /// </summary>
     internal Action<string>? FileDeleter { get => _Context.FileDeleter; set => _Context.FileDeleter = value; }
+    internal Action? RollbackFailure { get => _Context.RollbackFailure; set => _Context.RollbackFailure = value; }
 
     internal static bool IsTransientFileLockException(Exception ex)
     {
@@ -135,8 +136,16 @@ public partial class FileSystemStorageBackend : IS3StorageBackend
     /// <param name="rootDirectory">Directory containing the buckets.</param>
     /// <param name="uploadsDirectory">Directory for temporary uploads and backups, on the same filesystem as the storage root.</param>
     public FileSystemStorageBackend(string rootDirectory, string uploadsDirectory)
+        : this(rootDirectory, uploadsDirectory, null)
     {
-        _Context = new FileSystemProviderContext(rootDirectory, uploadsDirectory);
+    }
+
+    internal FileSystemStorageBackend(
+        string rootDirectory,
+        string uploadsDirectory,
+        Action<string>? beforeCommitRecovery)
+    {
+        _Context = new FileSystemProviderContext(rootDirectory, uploadsDirectory, beforeCommitRecovery);
         _BucketMetadata = new BucketMetadataOperations(_Context);
         _BucketOperations = new BucketOperations(_Context);
         _ObjectMetadata = new ObjectMetadataOperations(_Context);

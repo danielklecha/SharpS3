@@ -1,52 +1,53 @@
 # Telemetry & Observability
 
-SharpS3 includes built-in observability instrumented using standard .NET `System.Diagnostics.Metrics` and `System.Diagnostics.ActivitySource`. It provides zero-overhead distributed tracing and metrics that integrate natively with OpenTelemetry, Prometheus, Grafana, and Azure Application Insights.
+SharpS3 emits traces via `ActivitySource` and metrics via `Meter`. Both are named `S3Server` by default.
+They are enabled by default, but a host must subscribe and export them. Configure
+`SharpS3Settings.Telemetry` before constructing `SharpS3Server`; source and meter names can be changed
+with `ActivitySourceName` and `MeterName`.
 
----
+The request span covers parsing, authentication, and dispatch, including rejected requests. Dispatch
+completes the span when a response is created, not when the host finishes streaming the response body.
+Hosts must pass a successfully received request to `S3RequestDispatcher.DispatchAsync` to complete its
+telemetry. A request cannot be dispatched concurrently; an overlapping dispatch or dispatch after
+abandonment throws `InvalidOperationException`. Sequential dispatch reuse is supported for manually
+constructed requests, but only the original receive lifecycle carries telemetry. Dispose the request
+instead when a parsed request is abandoned before dispatch so its active count and span are completed.
+Object keys are omitted from spans by default; enabling them can expose sensitive names.
 
-## 1. Pipeline Tracing Stages
+Metrics include `s3server.requests`, `s3server.requests.active`, `s3server.request.duration`,
+`s3server.stage.duration`, `s3server.signature.validations`, `s3server.signature.duration`, and
+`s3server.errors`. Duration histograms use seconds. See `S3ServerTelemetryNames` for the complete
+list and attributes.
 
-Each request processed by `SharpS3Server` and `S3RequestDispatcher` generates an activity span tracking execution stages:
+Configured pre-request, authenticated-request, operation, and post-request hooks produce stage and
+callback telemetry. Ambient request telemetry is restored after receive/dispatch scopes and completed
+requests cannot be reused by detached work.
 
-| Stage Name | Description |
-|---|---|
-| `StageParse` | Header decoding, query string parsing, URL normalization, and `S3Request` initialization. |
-| `StageSignatureValidation` | SigV4 authorization header or presigned-query parsing, key derivation, and HMAC calculation. |
-| `StagePreRequest` | Execution of user-defined `PreRequestHandler` hook. |
-| `StageDispatch` | Operation matching and routing. |
-| `StageStorage` | Execution of `IS3StorageBackend` physical operations (disk I/O, streams). |
-| `StageSerialize` | Formatting `S3ServerResponse` and XML payload serialization. |
+Dispose the `ISharpS3Server` when its host shuts down. This releases the owned `Meter` and
+`ActivitySource`. For example, register it as a DI singleton so the container disposes it, or use a
+`using` scope for explicitly managed instances.
 
----
+## Console export in ASP.NET Core
 
-## 2. Metrics
-
-SharpS3 instruments the following metric instruments:
-
-* `s3.server.requests`: Counter tracking total S3 requests partitioned by HTTP method, action, bucket, and status code.
-* `s3.server.request.duration`: Histogram tracking request latency in milliseconds across stages.
-* `s3.server.bytes.received`: Total bytes uploaded via PUT and POST operations.
-* `s3.server.bytes.sent`: Total bytes downloaded via GET operations.
-* `s3.server.active_requests`: UpDownCounter tracking concurrent active requests.
-
----
-
-## 3. Configuring OpenTelemetry in ASP.NET Core
-
-Add OpenTelemetry packages to your server and register the SharpS3 sources:
+Reference `OpenTelemetry.Extensions.Hosting` and `OpenTelemetry.Exporter.Console`, then register:
 
 ```csharp
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
-using SharpS3.Telemetry;
+using SharpS3;
 
 builder.Services.AddOpenTelemetry()
     .WithTracing(tracing => tracing
-        .AddSource(S3ServerTelemetryNames.ActivitySourceName)
-        .AddAspNetCoreInstrumentation()
-        .AddOtlpExporter())
+        .AddSource(settings.Telemetry.ActivitySourceName)
+        .SetSampler(new AlwaysOnSampler())
+        .AddConsoleExporter())
     .WithMetrics(metrics => metrics
-        .AddMeter(S3ServerTelemetryNames.MeterName)
-        .AddAspNetCoreInstrumentation()
-        .AddPrometheusExporter());
+        .AddMeter(settings.Telemetry.MeterName)
+        .AddConsoleExporter());
 ```
+
+Metrics are exported periodically. Other exporters can send telemetry to a collector or monitoring system.
+This example samples every request, even when its parent is not sampled; choose an appropriate sampler
+for production.
+SharpS3's opt-in diagnostic messages are separate from tracing and metrics: configure
+`SharpS3Settings.Logging` and provide `SharpS3Settings.Logger` to receive them.

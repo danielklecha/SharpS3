@@ -10,7 +10,8 @@ using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Storage;
 
-internal sealed class BucketMetadataOperations(CallbackProviderContext context) : IS3BucketMetadataOperationProvider
+internal sealed class BucketMetadataOperations(CallbackProviderContext context) : IS3BucketMetadataOperationProvider,
+    IS3GetBucketPolicyService, IS3PutBucketPolicyService, IS3DeleteBucketPolicyService
 {
     private readonly CallbackProviderContext _Context = context;
 
@@ -65,4 +66,16 @@ internal sealed class BucketMetadataOperations(CallbackProviderContext context) 
     /// <inheritdoc />
     public Task SetBucketLoggingAsync(string bucket, BucketLoggingStatus loggingStatus, CancellationToken cancellationToken = default)
         => (_Context.SetBucketLogging ?? throw CallbackProviderContext.MissingCallback(nameof(_Context.SetBucketLogging)))(bucket, loggingStatus, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<string> GetBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+        => (_Context.GetBucketPolicy ?? throw CallbackProviderContext.MissingCallback(nameof(_Context.GetBucketPolicy)))(bucket, cancellationToken);
+
+    /// <inheritdoc />
+    public Task PutBucketPolicyAsync(string bucket, string policy, CancellationToken cancellationToken = default)
+        => (_Context.PutBucketPolicy ?? throw CallbackProviderContext.MissingCallback(nameof(_Context.PutBucketPolicy)))(bucket, policy, cancellationToken);
+
+    /// <inheritdoc />
+    public Task DeleteBucketPolicyAsync(string bucket, CancellationToken cancellationToken = default)
+        => (_Context.DeleteBucketPolicy ?? throw CallbackProviderContext.MissingCallback(nameof(_Context.DeleteBucketPolicy)))(bucket, cancellationToken);
 }

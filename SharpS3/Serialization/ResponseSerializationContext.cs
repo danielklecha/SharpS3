@@ -44,7 +44,6 @@ internal static class ResponseSerializationContext
         private static readonly AsyncLocal<int> _ListType = new();
         private static readonly AsyncLocal<bool> _SuppressListOwner = new();
         private static readonly AsyncLocal<bool> _DeleteQuiet = new();
-
         #endregion
 
         #region Internal-Methods

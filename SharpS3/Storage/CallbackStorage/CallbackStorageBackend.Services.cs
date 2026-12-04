@@ -45,6 +45,12 @@ public partial class CallbackStorageBackend
     /// <inheritdoc />
     public virtual IS3SetBucketLoggingService? SetBucketLoggingService => SetBucketLogging != null ? _BucketMetadata : null;
     /// <inheritdoc />
+    public virtual IS3GetBucketPolicyService? GetBucketPolicyService => GetBucketPolicy != null ? _BucketMetadata : null;
+    /// <inheritdoc />
+    public virtual IS3PutBucketPolicyService? PutBucketPolicyService => PutBucketPolicy != null ? _BucketMetadata : null;
+    /// <inheritdoc />
+    public virtual IS3DeleteBucketPolicyService? DeleteBucketPolicyService => DeleteBucketPolicy != null ? _BucketMetadata : null;
+    /// <inheritdoc />
     public virtual IS3GetObjectMetadataService? GetObjectMetadataService => GetObjectMetadata != null ? _ObjectOperations : null;
     /// <inheritdoc />
     public virtual IS3GetObjectService? GetObjectService => GetObject != null ? _ObjectOperations : null;

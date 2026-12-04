@@ -57,7 +57,11 @@ public class SharpS3TestHttpHandler : HttpMessageHandler
         {
             foreach (var h in request.Content.Headers)
             {
-                headers[h.Key] = h.Value.ToArray();
+                // Avoid duplicating Content-Type which may already be in request.Headers
+                if (!headers.ContainsKey(h.Key) || !h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                {
+                    headers[h.Key] = h.Value.ToArray();
+                }
             }
         }
 

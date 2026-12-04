@@ -27,6 +27,27 @@ The solution is divided into the following projects:
 - **[`SharpS3.Generators.Tests.Unit`](SharpS3.Generators.Tests.Unit)**: Unit tests for verifying source generator output and behavior.
 - **[`SharpS3.Tests.Unit`](SharpS3.Tests.Unit)** & **[`SharpS3.Tests.Integration`](SharpS3.Tests.Integration)**: Comprehensive test suites for protocol serialization, SigV4 authentication, storage backends, and end-to-end client/server workflows.
 
+### Key Encoding Architecture (`SharpS3.Protocol`)
+
+SharpS3 uses a centralized **Key Encoding Service** (`IKeyEncodingService`) to handle all object key encoding/decoding between the wire format and internal representation. This centralizes the logic for:
+
+- **Client-side encoding**: Per-segment percent-encoding (`EncodeKeyForWire`)
+- **Server-side decoding**: Single-decode from transport layer (`DecodeKeyFromTransport`) — ASP.NET Core/Kestrel already fully decodes the path except `%2F`
+- **Copy source headers**: Decoding copy-source keys (`DecodeCopySourceKey`)
+- **SigV4 canonicalization**: Canonical URI construction per AWS SigV4 spec (`CanonicalizeKeyForSigning`)
+
+The abstraction is defined in `SharpS3.Protocol.IKeyEncodingService` with a default implementation `SharpS3.Protocol.KeyEncodingService`. Both `SharpS3Client` and `SharpS3Server` initialize a default instance, and custom implementations can be injected via:
+
+```csharp
+// Client
+var options = new SharpS3ClientOptions { KeyEncodingService = new CustomKeyEncodingService() };
+
+// Server
+var settings = new SharpS3Settings { KeyEncodingService = new CustomKeyEncodingService() };
+```
+
+The generator (`XmlSerializerSourceGenerator`) uses `S3XmlEncodingHelperIsListing(tag)` to determine which XML elements should be URL-encoded when `encoding-type=url` is specified in listing operations.
+
 ## How to Contribute
 
 ### Building the Project

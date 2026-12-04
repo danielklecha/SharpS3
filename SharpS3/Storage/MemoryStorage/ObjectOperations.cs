@@ -442,8 +442,7 @@ internal sealed class ObjectOperations : IS3ObjectDataOperationProvider, IS3Chec
         long replacedBytes = 0;
         lock (_Context._BucketLifecycleLock)
         {
-            if (!ReferenceEquals(_Context.GetBucket(destBucket), destB))
-                throw new S3Exception(new Error(ErrorCode.NoSuchBucket));
+            _Context.EnsureBucketIsCurrent(destBucket, destB);
             destVersion.VersionId = _Context.GetBucketVersioning(destBucket).Status == VersioningStatusEnum.Enabled
                 ? Guid.NewGuid().ToString("N")
                 : "null";

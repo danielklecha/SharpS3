@@ -289,6 +289,7 @@ public partial class SharpS3ServerTests
         reqForDispatch.IsSignatureValidated = false;
         using var serverTelemetry = new S3ServerTelemetry(new S3ServerTelemetrySettings(), () => settings, () => true);
         var rtSigFail = serverTelemetry.BeginRequest();
+        reqForDispatch.Telemetry = rtSigFail;
         RequestTelemetry.Current = rtSigFail;
         try
         {

@@ -29,7 +29,7 @@ public partial class S3RequestDispatcher
         var metadata = ExtractUserMetadata(req);
         long userBytes = 0;
         foreach (var pair in metadata)
-            userBytes += Encoding.UTF8.GetByteCount(pair.Key) + Encoding.UTF8.GetByteCount(pair.Value ?? string.Empty);
+            userBytes += Encoding.UTF8.GetByteCount(pair.Key) + Encoding.UTF8.GetByteCount(pair.Value);
         if (userBytes > MaxUserMetadataBytes)
             throw new S3Exception(new Error(ErrorCode.MetadataTooLarge));
 

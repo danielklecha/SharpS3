@@ -75,6 +75,7 @@ public sealed class S3AclAuthorizer : IS3Authorizer
             case S3RequestType.BucketReadWebsite:
             case S3RequestType.BucketReadLogging:
             case S3RequestType.BucketReadObjectLock:
+            case S3RequestType.BucketReadPolicy:
                 await RequireBucketAsync(request.Bucket, PermissionEnum.FullControl, principal, cancellationToken).ConfigureAwait(false);
                 break;
             case S3RequestType.BucketDelete:
@@ -85,6 +86,8 @@ public sealed class S3AclAuthorizer : IS3Authorizer
             case S3RequestType.BucketDeleteWebsite:
             case S3RequestType.BucketWriteLogging:
             case S3RequestType.BucketWriteObjectLock:
+            case S3RequestType.BucketWritePolicy:
+            case S3RequestType.BucketDeletePolicy:
                 await RequireBucketOwnerAsync(request.Bucket, principal, cancellationToken).ConfigureAwait(false);
                 break;
 
