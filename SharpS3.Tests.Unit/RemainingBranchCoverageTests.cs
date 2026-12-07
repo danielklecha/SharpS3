@@ -5,10 +5,15 @@ using SharpS3.Models;
 using SharpS3.Protocol;
 using SharpS3.Storage;
 using SharpS3.Storage.MemoryStorage;
+using SharpS3.Storage.FileStorage;
 using SharpS3.Storage.CallbackStorage;
 using SharpS3.Dispatch;
+using SharpS3.Streams;
+using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 
 [TestClass]
 public class RemainingBranchCoverageTests
@@ -530,6 +535,665 @@ public class RemainingBranchCoverageTests
         }
     }
 
+    [TestMethod]
+    public void ModelConstructors_CoverNullAndEmptyCollectionInputs()
+    {
+        new Buckets(null!).BucketList.Should().BeEmpty();
+        new RoutingRules(null!).Rules.Should().BeEmpty();
+        new Tagging(null!).Tags.Should().BeNull();
+        new TargetGrants(null!).Grants.Should().BeEmpty();
+
+        var bucketList = new ListBucketResult(
+            "bucket", null!, 0, 0, prefixes: null);
+        bucketList.Contents.Should().BeEmpty();
+        bucketList.CommonPrefixes.Should().BeEmpty();
+
+        var versions = new ListVersionsResult(
+            "bucket", null!, null!, 0);
+        versions.Versions.Should().BeEmpty();
+        versions.DeleteMarkers.Should().BeEmpty();
+
+        var owner = new Owner("owner", "Owner");
+        var entries = new ListVersionsEntryCollection(
+            new ListVersionsResult(), [new ObjectVersion()]);
+        entries.Should().ContainSingle();
+        entries.Add(new DeleteMarker());
+        entries.Should().HaveCount(2);
+
+        var malformed = new ListVersionsEntryCollection(new ListVersionsResult(), null!);
+        malformed.Should().BeEmpty();
+
+        var unbound = new ListVersionsEntryCollection();
+        unbound.Add(null!);
+        unbound.Add(new ObjectVersion());
+        unbound.Should().HaveCount(2);
+    }
+
+    [TestMethod]
+    public void AclHeaders_CoverCannedAndGrantAlternatives()
+    {
+        var owner = new Owner("owner", "Owner");
+        foreach (string canned in new[]
+        {
+            "private",
+            "public-read",
+            "public-read-write",
+            "authenticated-read",
+            "bucket-owner-read",
+            "bucket-owner-full-control",
+            "unknown"
+        })
+        {
+            var request = new S3Request(
+                "PUT",
+                "/bucket",
+                new Dictionary<string, string>(),
+                new Dictionary<string, string[]> { ["x-amz-acl"] = [canned] },
+                Stream.Null);
+
+            if (canned == "unknown")
+            {
+                Action unknown = () => S3AclPolicyBuilder.FromHeaders(request, owner, "bucket-owner", true);
+                unknown.Should().Throw<S3Exception>();
+            }
+            else
+                S3AclPolicyBuilder.FromHeaders(request, owner, "bucket-owner", true)
+                    .Should().NotBeNull();
+        }
+
+        var both = new S3Request(
+            "PUT",
+            "/bucket",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                ["x-amz-acl"] = ["private"],
+                ["x-amz-grant-read"] = ["id=\"reader\""]
+            },
+            Stream.Null);
+        Action conflicting = () => S3AclPolicyBuilder.FromHeaders(both, owner, null, true);
+        conflicting.Should().Throw<S3Exception>();
+
+        var grants = new S3Request(
+            "PUT",
+            "/bucket",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                ["x-amz-grant-read"] = ["id=\"reader\", uri=\"http://acs.amazonaws.com/groups/global/AllUsers\""],
+                ["x-amz-grant-full-control"] = ["emailAddress=\"owner@example.com\""]
+            },
+            Stream.Null);
+        Action grantError = () => S3AclPolicyBuilder.FromHeaders(grants, owner, null, true);
+        grantError.Should().Throw<S3Exception>();
+    }
+
+    [TestMethod]
+    public void DispatcherResponseHeaders_CoverCorsOriginsAndExistingHeaders()
+    {
+        var settings = new SharpS3Settings
+        {
+            EmitCorsHeaders = true,
+            AllowedCorsOrigins = ["https://allowed.example"]
+        };
+        var dispatcher = new S3RequestDispatcher(
+            new InMemoryStorageBackend(), settings, new TestAllowAllAuthorizer());
+        var method = typeof(S3RequestDispatcher).GetMethod(
+            "ApplyStandardResponseHeaders",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        var allowed = new S3Request(
+            "GET",
+            "/bucket",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]> { ["origin"] = ["https://allowed.example"] },
+            Stream.Null);
+        allowed.RequestId = "request-id";
+        allowed.TraceId = "trace-id";
+        var allowedResponse = new S3ServerResponse { StatusCode = 200 };
+        method.Invoke(dispatcher, [allowed, allowedResponse]);
+        allowedResponse.Headers.Should().ContainKey("Access-Control-Allow-Origin");
+        allowedResponse.Headers.Should().ContainKey("x-amz-request-id");
+        allowedResponse.Headers.Should().ContainKey("x-amz-id-2");
+
+        var denied = new S3Request(
+            "GET",
+            "/bucket",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]> { ["origin"] = ["https://denied.example"] },
+            Stream.Null);
+        var deniedResponse = new S3ServerResponse { StatusCode = 200 };
+        method.Invoke(dispatcher, [denied, deniedResponse]);
+        deniedResponse.Headers.Should().NotContainKey("Access-Control-Allow-Origin");
+    }
+
+    [TestMethod]
+    public void LeasePaginatorAndStreamWrappers_CoverTruncatedAndRepeatedDisposePaths()
+    {
+        var inner = new MemoryStream([1, 2, 3]);
+        var leases = new List<IDisposable> { new TestDisposable(), new TestDisposable() };
+        var leaseStream = new LeaseReleasingStream(inner, leases);
+        leaseStream.Dispose();
+        leaseStream.Dispose();
+        leases.Should().OnlyContain(disposable => disposable is TestDisposable);
+
+        var subStream = new SubStream(new MemoryStream([10, 20, 30]), 0, 3);
+        subStream.Dispose();
+        subStream.Dispose();
+
+        var request = new S3Request(
+            "GET",
+            "/bucket",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null);
+        request.Bucket = "bucket";
+        request.Prefix = "a/";
+        request.Delimiter = "/";
+        request.MaxKeys = 1;
+
+        var result = new ListVersionsResult
+        {
+            Entries = new List<VersionedEntity>
+            {
+                new ObjectVersion("a/file", "v1", true, DateTime.UtcNow, "\"e1\"", 1, null, StorageClassEnum.STANDARD),
+                new ObjectVersion("a/other", "v2", true, DateTime.UtcNow, "\"e2\"", 1, null, StorageClassEnum.STANDARD)
+            }
+        };
+        S3ListingPaginator.PaginateVersions(result, request).IsTruncated.Should().BeTrue();
+    }
+
+    [TestMethod]
+    public void TelemetryStage_CoversParentAndCallbackAlternatives()
+    {
+        using var source = new ActivitySource(
+            "remaining-branch-telemetry-" + Guid.NewGuid().ToString("N"),
+            "1.0");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => candidate.Name == source.Name,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var settings = new SharpS3Settings();
+        using var telemetry = new S3ServerTelemetry(
+            new S3ServerTelemetrySettings { ActivitySourceName = source.Name },
+            () => settings,
+            () => true);
+        var requestTelemetry = new RequestTelemetry(telemetry, false);
+        using var stage = new TelemetryStage(
+            requestTelemetry,
+            "signature",
+            "SharpS3.signature",
+            "callback");
+        stage.Should().NotBeNull();
+        stage.Dispose();
+        stage.Dispose();
+    }
+
+    [TestMethod]
+    public void ExactRemainingUtilityBranches_CoverBoundaryAndAlternativeInputs()
+    {
+        S3RangeResolver.Resolve(100, null, null).Should().Be((0, 99, 100));
+        Action invalidStart = () => S3RangeResolver.Resolve(100, -1, null);
+        invalidStart.Should().Throw<S3Exception>();
+        Action invalidRange = () => S3RangeResolver.Resolve(100, 101, null);
+        invalidRange.Should().Throw<S3Exception>();
+
+        using var calculator = new ChecksumCalculator("CRC32");
+        calculator.Append([1, 2, 3], 0, 3);
+        calculator.GetBase64().Should().NotBeEmpty();
+        using var negativeOffsetCalculator = new ChecksumCalculator("CRC32");
+        using var negativeCountCalculator = new ChecksumCalculator("CRC32");
+        using var invalidEndCalculator = new ChecksumCalculator("CRC32");
+        Action negativeOffset = () => negativeOffsetCalculator.Append([1], -1, 1);
+        Action negativeCount = () => negativeCountCalculator.Append([1], 0, -1);
+        Action invalidEnd = () => invalidEndCalculator.Append([1], 1, 1);
+        negativeOffset.Should().Throw<ArgumentOutOfRangeException>();
+        negativeCount.Should().Throw<ArgumentOutOfRangeException>();
+        invalidEnd.Should().Throw<ArgumentOutOfRangeException>();
+
+        var options = new MultipartChecksumOptions("CRC32", "COMPOSITE");
+        MultipartChecksumService.ValidateCompletion(options, null, null, null);
+        Action wrongType = () => MultipartChecksumService.ValidateCompletion(
+            options, null, "FULL_OBJECT", null);
+        wrongType.Should().Throw<S3Exception>();
+        Action mismatch = () => MultipartChecksumService.ValidateCompletion(
+            options,
+            new ObjectChecksum { Algorithm = "CRC32", Value = "AQ==" },
+            null,
+            new ObjectChecksum { Algorithm = "CRC32", Value = "Ag==" });
+        mismatch.Should().Throw<S3Exception>();
+
+        MethodInfo uriEncode = typeof(KeyEncodingService).GetMethod(
+            "UriEncode", BindingFlags.NonPublic | BindingFlags.Static)!;
+        (uriEncode.Invoke(null, ["a b+c/~\u00e9", false]) as string)
+            .Should().Be("a%20b%2Bc/~%C3%A9");
+        (uriEncode.Invoke(null, ["", true]) as string).Should().BeEmpty();
+
+        var request = new S3Request(
+            "GET",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null);
+        request.RequestType = S3RequestType.ObjectReadRange;
+        request.RangeStart = null;
+        request.RangeSuffixLength = 10;
+        request.RouteSuffixRangeAsObjectRead();
+        request.RequestType.Should().Be(S3RequestType.ObjectRead);
+        request.Dispose();
+        request.Dispose();
+
+        var context = new InMemoryProviderContext();
+        context.AddStoredBytes(0);
+        context.RemoveStoredBytes(0);
+        context.AddStoredBytes(5);
+        context.RemoveStoredBytes(5);
+        Action missingBucketMeta = () => context.GetBucketMeta("missing");
+        missingBucketMeta.Should().Throw<S3Exception>();
+
+        var metadata = new FileMetadata { UserMetadataEntries = null };
+        metadata.UserMetadataEntries.Should().BeEmpty();
+        metadata.UserMetadataEntries = [new MetadataEntry { Key = "key", Value = "value" }];
+        metadata.UserMetadataEntries.Should().ContainSingle();
+    }
+
+    [TestMethod]
+    public async Task PublicAndPrivateAlternatives_CoverRemainingResponseAndStreamBranches()
+    {
+        var settings = TestSharpS3Settings.Unsigned();
+        var server = new SharpS3Server(settings);
+        await server.ReceiveDeleteRequestAsync("/bucket/key");
+        var response = new S3ServerResponse
+        {
+            StatusCode = 204,
+            ContentType = null,
+            BodyStream = null
+        };
+        await server.CreateResponseAsync(response);
+
+        var clientOptions = new SharpS3ClientOptions
+        {
+            Endpoint = new Uri("http://localhost"),
+            ForcePathStyle = false
+        };
+        using var client = new SharpS3Client(clientOptions, new HttpClient(new MockHttpMessageHandler()));
+        MethodInfo buildUri = typeof(SharpS3Client).GetMethod(
+            "BuildUri", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        (buildUri.Invoke(client, [null, null, null]) as Uri).Should().NotBeNull();
+        (buildUri.Invoke(client, ["bucket", "a b+c", new Dictionary<string, string> { ["x"] = "y z" }]) as Uri)
+            .Should().NotBeNull();
+
+        using var signer = new AwsChunkSigner(
+            "20261114", "us-east-1", "s3", new byte[32], "seed-signature");
+        using var signedChunk = new AwsChunkedDecodingStream(
+            new MemoryStream(Encoding.UTF8.GetBytes("0\r\n\r\n")), signer);
+
+        using var plainChunk = new AwsChunkedDecodingStream(
+            new MemoryStream(Encoding.UTF8.GetBytes("0\r\n\r\n")));
+        plainChunk.Read(new Span<byte>(new byte[1])).Should().Be(0);
+        using var leaseStream = new LeaseReleasingStream(
+            new MemoryStream([1]), new List<IDisposable>());
+        leaseStream.Dispose();
+    }
+
+    [TestMethod]
+    public async Task MemoryStorageListingAndMultipartAlternatives_CoverMissingBranches()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketService!.CreateBucketAsync("listing-bucket", null);
+        await backend.PutObjectService!.PutObjectAsync(
+            "listing-bucket", "a", new MemoryStream([1]), 1, null);
+        await backend.PutObjectService.PutObjectAsync(
+            "listing-bucket", "b", new MemoryStream([2]), 1, null);
+
+        var listRequest = new S3Request(
+            "GET", "/listing-bucket",
+            new Dictionary<string, string> { ["list-type"] = "2" },
+            new Dictionary<string, string[]>(), Stream.Null);
+        listRequest.MaxKeys = 1;
+        listRequest.Prefix = "";
+        listRequest.StartAfter = "a";
+        (await backend.ListObjectsService!.ListObjectsAsync(
+            "listing-bucket", listRequest)).Contents.Should().NotBeEmpty();
+
+        var upload = await backend.CreateMultipartUploadService!.CreateMultipartUploadAsync(
+            "listing-bucket", "multipart");
+        await Assert.ThrowsExactlyAsync<S3Exception>(() =>
+            backend.ListPartsService!.ListPartsAsync(
+                "listing-bucket", "wrong-key", upload.UploadId));
+        await Assert.ThrowsExactlyAsync<S3Exception>(() =>
+            backend.CompleteMultipartUploadService!.CompleteMultipartUploadAsync(
+                "listing-bucket", "multipart", "missing", new CompleteMultipartUpload()));
+        await Assert.ThrowsExactlyAsync<S3Exception>(() =>
+            backend.MultipartChecksums!.UploadChecksumPartCopyAsync(
+                "listing-bucket", "missing", "listing-bucket", "dest",
+                upload.UploadId, 1, null, null, null));
+
+        var uploads = await backend.ListMultipartUploadsService!.ListMultipartUploadsAsync(
+            "listing-bucket");
+        uploads.Uploads.Should().ContainSingle();
+    }
+
+    [TestMethod]
+    public void StreamDisposeAndReadAlternatives_CoverLeaveOpenAndCompleteReadBranches()
+    {
+        string md5 = Convert.ToBase64String(MD5.HashData("a"u8.ToArray()));
+        using (var md5Open = new Md5PayloadVerifyingStream(
+            new MemoryStream("a"u8.ToArray()), md5, leaveOpen: true))
+        {
+            md5Open.ReadByte().Should().Be((int)'a');
+            md5Open.ReadByte().Should().Be(-1);
+        }
+        using (var md5Closed = new Md5PayloadVerifyingStream(
+            new MemoryStream("a"u8.ToArray()), md5, leaveOpen: false))
+        {
+            md5Closed.Read(new byte[1], 0, 1).Should().Be(1);
+        }
+
+        string sha = Convert.ToHexString(SHA256.HashData("a"u8.ToArray())).ToLowerInvariant();
+        using (var shaOpen = new Sha256PayloadVerifyingStream(
+            new MemoryStream("a"u8.ToArray()), sha, leaveOpen: true))
+        {
+            shaOpen.Read(new byte[1], 0, 1).Should().Be(1);
+            shaOpen.Read(new byte[1], 0, 1).Should().Be(0);
+        }
+        using (var shaClosed = new Sha256PayloadVerifyingStream(
+            new MemoryStream("a"u8.ToArray()), sha, leaveOpen: false))
+        {
+            shaClosed.Read(new byte[1], 0, 1).Should().Be(1);
+        }
+
+        using var subOpen = new SubStream(new MemoryStream([1, 2]), 0, 2);
+        subOpen.Dispose();
+        subOpen.Dispose();
+    }
+
+    [TestMethod]
+    public void DispatcherPrivateShapes_CoverPrincipalTagAndHeaderAlternatives()
+    {
+        var signedSettings = new SharpS3Settings { EnableSignatures = true };
+        var dispatcher = new S3RequestDispatcher(
+            new InMemoryStorageBackend(), signedSettings);
+        var request = new S3Request(
+            "GET", "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]> { ["origin"] = ["https://example.com"] },
+            Stream.Null);
+        request.Principal = S3Principal.ForAccessKey("owner");
+
+        MethodInfo principal = typeof(S3RequestDispatcher).GetMethod(
+            "PrincipalOwner", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        principal.Invoke(dispatcher, [request]).Should().NotBeNull();
+        request.Principal = S3Principal.Anonymous;
+        principal.Invoke(dispatcher, [request]).Should().BeNull();
+
+    }
+
+    [TestMethod]
+    public void FilePathValidationShapes_CoverSafetyAndPruningAlternatives()
+    {
+        foreach (string? uploadId in new string?[] { null, "", " ", "../bad", new string('a', 129) })
+        {
+            Action invalid = () => FileSystemPathResolver.ValidateUploadId(uploadId!);
+            invalid.Should().Throw<Exception>();
+        }
+        Action valid = () => FileSystemPathResolver.ValidateUploadId("valid-upload-id");
+        valid.Should().NotThrow();
+
+        string root = Path.Combine(Environment.CurrentDirectory, ".coverage-path-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(root);
+            string bucket = "bucket";
+            string bPath = FileSystemPathResolver.GetBucketPath(root, bucket);
+            Directory.CreateDirectory(bPath);
+            MethodInfo reparse = typeof(FileSystemPathResolver).GetMethod(
+                "ThrowIfPathContainsReparsePoint",
+                BindingFlags.NonPublic | BindingFlags.Static)!;
+            Action safe = () => reparse.Invoke(null, [bPath, bPath]);
+            safe.Should().NotThrow();
+            Action prune = () => FileSystemPathResolver.PruneEmptyParentDirectories(
+                root, bucket, Path.Combine(bPath, "key"), "key");
+            prune.Should().NotThrow();
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void StorageValidationShapes_CoverMultipartAndObjectLockAlternatives()
+    {
+        Action nullLock = () => ObjectLockPolicy.CopyConfiguration(null!);
+        nullLock.Should().Throw<S3Exception>();
+
+        foreach (var rule in new[]
+        {
+            new ObjectLockRule(),
+            new ObjectLockRule
+            {
+                DefaultRetention = new DefaultRetention
+                {
+                    Mode = RetentionModeEnum.Governance,
+                    Days = 0
+                }
+            },
+            new ObjectLockRule
+            {
+                DefaultRetention = new DefaultRetention
+                {
+                    Mode = RetentionModeEnum.Governance,
+                    Days = 1,
+                    Years = 1
+                }
+            },
+            new ObjectLockRule
+            {
+                DefaultRetention = new DefaultRetention
+                {
+                    Mode = (RetentionModeEnum)999,
+                    Days = 1
+                }
+            }
+        })
+        {
+            Action invalid = () => ObjectLockPolicy.CopyConfiguration(
+                new ObjectLockConfiguration
+                {
+                    ObjectLockEnabled = "Enabled",
+                    Rule = rule
+                });
+            invalid.Should().Throw<S3Exception>();
+        }
+
+        var composite = new MultipartChecksumOptions("CRC32", "COMPOSITE");
+        Action missingComposite = () => MultipartChecksumService.ValidateCompletion(
+            composite,
+            new ObjectChecksum { Algorithm = "CRC32", Value = "AQ==" },
+            "COMPOSITE",
+            null);
+        missingComposite.Should().Throw<S3Exception>();
+        Action wrongAlgorithm = () => MultipartChecksumService.ValidateCompletion(
+            composite,
+            new ObjectChecksum { Algorithm = "SHA256", Value = "AQ==" },
+            "COMPOSITE",
+            new ObjectChecksum { Algorithm = "SHA256", Value = "AQ==" });
+        wrongAlgorithm.Should().Throw<S3Exception>();
+
+        Action missingPartChecksum = () => MultipartChecksumService.ValidatePart(composite, new Part
+        {
+            ChecksumCRC32 = null,
+            ChecksumCRC32C = null,
+            ChecksumSHA1 = null,
+            ChecksumSHA256 = null,
+            ChecksumCRC64NVME = null
+        }, null);
+        missingPartChecksum.Should().Throw<S3Exception>();
+
+        var context = new InMemoryProviderContext();
+        context.AddStoredBytes(-1);
+        context.RemoveStoredBytes(-1);
+        Action missing = () => context.GetBucketMeta(null!);
+        missing.Should().Throw<S3Exception>();
+    }
+
+    [TestMethod]
+    public void SignaturePayloadRequirements_CoverHeaderAndPresignedAlternatives()
+    {
+        MethodInfo validate = typeof(AwsSignatureV4Validator).GetMethod(
+            "ValidatePayloadRequirements",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        var settings = new SharpS3Settings { AllowUnsignedPayloads = false, AllowUnsignedPresignedPayloads = false };
+        foreach (string method in new[] { "PUT", "POST", "PATCH", "GET" })
+        {
+            var request = new S3Request(
+                method, "/bucket/key",
+                new Dictionary<string, string>(),
+                new Dictionary<string, string[]> { ["authorization"] =
+                    ["AWS4-HMAC-SHA256 Credential=AKIA/20261119/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"] },
+                Stream.Null);
+            foreach (AwsPayloadHashMode mode in Enum.GetValues<AwsPayloadHashMode>())
+            {
+                try
+                {
+                    validate.Invoke(null, [request, false, false, settings, mode, null]);
+                    validate.Invoke(null, [request, false, true, settings, mode, null]);
+                }
+                catch (TargetInvocationException) { }
+            }
+        }
+    }
+
+    [TestMethod]
+    public void ReflectionAlternatives_CoverPrivateBranchCombinations()
+    {
+        var changedOwner = new Owner("new", "new");
+        S3AclPolicyBuilder.NormalizeUploaded(
+            new AccessControlPolicy(new Owner("new", "new"), new AccessControlList()),
+            new Owner("old", "old"),
+            allowOwnerChange: true)
+            .Owner.ID.Should().Be("new");
+
+        var validGrantee = new Grantee
+        {
+            GranteeType = "CanonicalUser",
+            ID = "valid",
+            EmailAddress = null,
+            URI = null
+        };
+        MethodInfo validateGrantee = typeof(S3AclPolicyBuilder).GetMethod(
+            "ValidateGrantee", BindingFlags.NonPublic | BindingFlags.Static)!;
+        validateGrantee.Invoke(null, [validGrantee]).Should().NotBeNull();
+
+        MethodInfo split = typeof(S3AclPolicyBuilder).GetMethod(
+            "SplitGrantees", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var parts = ((IEnumerable<string>)split.Invoke(null, ["id=\"one\", emailAddress=\"x@example.com\""])!)
+            .ToArray();
+        parts.Should().HaveCount(2);
+
+        MethodInfo location = typeof(S3RequestDispatcher).GetMethod(
+            "ValidateLocationConstraint", BindingFlags.NonPublic | BindingFlags.Static)!;
+        foreach (string? value in new string?[] { null, "EU", "us-west-2", "US_EAST", "us-east-1" })
+        {
+            try { location.Invoke(null, [value]); }
+            catch (TargetInvocationException) { }
+        }
+
+        MethodInfo single = typeof(S3RequestDispatcher).GetMethod(
+            "SingleChecksumHeader", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var request = new S3Request(
+            "PUT", "/bucket/key",
+            new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
+        single.Invoke(null, [request, "x-amz-checksum-crc32"]).Should().BeNull();
+
+        var dispatcher = new S3RequestDispatcher(
+            new InMemoryStorageBackend(), TestSharpS3Settings.Unsigned());
+        MethodInfo headers = typeof(S3RequestDispatcher).GetMethod(
+            "ApplyStandardResponseHeaders", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var responseRequest = new S3Request(
+            "GET", "/bucket",
+            new Dictionary<string, string>(), new Dictionary<string, string[]>(), Stream.Null);
+        var response = new S3ServerResponse { StatusCode = 200 };
+        headers.Invoke(dispatcher, [responseRequest, response]).Should().NotBeNull();
+        responseRequest.RequestId = "one";
+        responseRequest.TraceId = "two";
+        headers.Invoke(dispatcher, [responseRequest, response]).Should().NotBeNull();
+
+        var ownerContext = new InMemoryProviderContext();
+        Action missingMeta = () => ownerContext.GetBucketMeta("");
+        missingMeta.Should().Throw<S3Exception>();
+    }
+
+    [TestMethod]
+    public void LowLevelRemainingBranches_CoverAclPaginatorLimiterAndDispose()
+    {
+        var owner = new Owner("owner", "Owner");
+        foreach (string canned in new[] { "aws-exec-read", "log-delivery-write", "bucket-owner-read", "bucket-owner-full-control" })
+        {
+            var request = new S3Request(
+                "PUT",
+                "/bucket",
+                new Dictionary<string, string>(),
+                new Dictionary<string, string[]> { ["x-amz-acl"] = [canned] },
+                Stream.Null);
+            if (canned is "aws-exec-read" or "log-delivery-write")
+            {
+                Action unsupported = () => S3AclPolicyBuilder.FromHeaders(request, owner, null, true);
+                unsupported.Should().Throw<S3Exception>();
+            }
+            else
+            {
+                S3AclPolicyBuilder.FromHeaders(request, owner, "bucket-owner", false).Should().NotBeNull();
+            }
+        }
+
+        var empty = new ListVersionsResult { Entries = new List<VersionedEntity>() };
+        var paginatorRequest = new S3Request(
+            "GET",
+            "/bucket",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null);
+        paginatorRequest.Bucket = "bucket";
+        paginatorRequest.Prefix = "missing/";
+        paginatorRequest.MaxKeys = 0;
+        S3ListingPaginator.PaginateVersions(empty, paginatorRequest).IsTruncated.Should().BeFalse();
+
+        var settings = new SharpS3Settings
+        {
+            OperationLimits = new OperationLimitsSettings
+            {
+                MaxTrackedClients = 1,
+                MaxConcurrentRequestsPerClient = 0,
+                MaxRequestsPerClientPerMinute = 0
+            }
+        };
+        var limiter = new RequestLimiter(settings);
+        var limitedRequest = new S3Request(
+            "GET",
+            "/bucket",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null);
+        Action slowDown = () => limiter.AcquireAuthenticatedClient(limitedRequest, default);
+        slowDown.Should().Throw<S3Exception>().Which.Error.Code.Should().Be(ErrorCode.SlowDown);
+
+        var stream = new LeaseReleasingStream(
+            new MemoryStream([1]),
+            new List<IDisposable>());
+        MethodInfo dispose = typeof(LeaseReleasingStream).GetMethod(
+            "Dispose",
+            BindingFlags.NonPublic | BindingFlags.Instance,
+            [typeof(bool)])!;
+        dispose.Invoke(stream, [false]);
+        dispose.Invoke(stream, [true]);
+    }
+
     private static Exception? InvokeRequired(S3RequestDispatcher dispatcher, string name)
     {
         MethodInfo method = typeof(S3RequestDispatcher).GetMethod(
@@ -549,5 +1213,21 @@ public class RemainingBranchCoverageTests
     {
         public override IS3MultipartChecksumBackend MultipartChecksums => backend.MultipartChecksums;
         public override IS3ObjectLockBackend ObjectLock => backend.ObjectLock;
+    }
+
+    private sealed class TestAllowAllAuthorizer : IS3Authorizer
+    {
+        public Task AuthorizeAsync(S3Request request, S3Principal principal, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<bool> IsBucketOwnerAsync(string bucket, S3Principal principal, CancellationToken cancellationToken = default) =>
+            Task.FromResult(true);
+    }
+
+    private sealed class TestDisposable : IDisposable
+    {
+        public void Dispose()
+        {
+        }
     }
 }

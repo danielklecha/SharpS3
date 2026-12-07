@@ -209,6 +209,17 @@ public class S3AclPolicyBuilderTests
     }
 
     [TestMethod]
+    public void NormalizeUploaded_AmazonCustomerByEmailGrantee_ThrowsUnresolvableGrantByEmailAddress()
+    {
+        var policy = new AccessControlPolicy(Owner, new AccessControlList(new List<Grant>
+        {
+            new Grant(new AmazonCustomerByEmail(), PermissionEnum.Read)
+        }));
+        Action act = () => S3AclPolicyBuilder.NormalizeUploaded(policy, Owner, false);
+        act.Should().Throw<S3Exception>().Which.Error.Code.Should().Be(ErrorCode.UnresolvableGrantByEmailAddress);
+    }
+
+    [TestMethod]
     public void Clone_ReturnsCopyWithSameGrants()
     {
         var policy = new AccessControlPolicy(Owner, new AccessControlList(new List<Grant>

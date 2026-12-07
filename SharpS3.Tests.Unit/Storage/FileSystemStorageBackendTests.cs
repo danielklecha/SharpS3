@@ -56,6 +56,30 @@ public partial class FileSystemStorageBackendTests
     }
 
     [TestMethod]
+    public void ConfigurationProperties_ReturnAssignedValues()
+    {
+        var owner = new Owner("custom-owner", "custom");
+        Action<string> directoryDeleter = _ => { };
+        Action<string, bool> recursiveDirectoryDeleter = (_, _) => { };
+        Action<string> fileDeleter = _ => { };
+        Action rollbackFailure = () => { };
+
+        _backend.DefaultOwner = owner;
+        _backend.ValidatePartETags = false;
+        _backend.DirectoryDeleter = directoryDeleter;
+        _backend.RecursiveDirectoryDeleter = recursiveDirectoryDeleter;
+        _backend.FileDeleter = fileDeleter;
+        _backend.RollbackFailure = rollbackFailure;
+
+        _backend.DefaultOwner.Should().BeSameAs(owner);
+        _backend.ValidatePartETags.Should().BeFalse();
+        _backend.DirectoryDeleter.Should().BeSameAs(directoryDeleter);
+        _backend.RecursiveDirectoryDeleter.Should().BeSameAs(recursiveDirectoryDeleter);
+        _backend.FileDeleter.Should().BeSameAs(fileDeleter);
+        _backend.RollbackFailure.Should().BeSameAs(rollbackFailure);
+    }
+
+    [TestMethod]
     public void Constructor_NullDirectory_ThrowsArgumentNullException()
     {
         Action act1 = () => new FileSystemStorageBackend(null!, _uploadsDir);

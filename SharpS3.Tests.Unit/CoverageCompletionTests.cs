@@ -24,6 +24,119 @@ using SharpS3.Streams;
 public sealed class CoverageCompletionTests
 {
     [TestMethod]
+    public async Task Dispatcher_UnsupportedRequest_WithNullCustomResponse_ThrowsNotImplemented()
+    {
+        var settings = new SharpS3Settings
+        {
+            EnableSignatures = false,
+            DefaultRequestHandler = _ => Task.FromResult<S3ServerResponse?>(null)
+        };
+        var dispatcher = new S3RequestDispatcher(new InMemoryStorageBackend(), settings);
+        var request = new S3Request(
+            "POST",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null);
+        request.RequestType = S3RequestType.Unsupported;
+
+        Func<Task> act = () => dispatcher.DispatchAsync(request);
+
+        (await act.Should().ThrowAsync<S3Exception>())
+            .Which.Error.Code.Should().Be(ErrorCode.NotImplemented);
+    }
+
+    [TestMethod]
+    public void Dispatcher_NonChecksumTrailer_OnReadRequest_IsAllowed()
+    {
+        var request = new S3Request(
+            "GET",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                ["x-amz-trailer"] = ["x-amz-meta-signature"]
+            },
+            Stream.Null);
+        request.RequestType = S3RequestType.ObjectRead;
+        var dispatcher = new S3RequestDispatcher(
+            new InMemoryStorageBackend(),
+            TestSharpS3Settings.Unsigned());
+        MethodInfo validate = typeof(S3RequestDispatcher).GetMethod(
+            "RejectUnsupportedChecksumOperations",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        validate.Invoking(method => method.Invoke(dispatcher, [request]))
+            .Should().NotThrow();
+    }
+
+    [TestMethod]
+    public void UploadChecksum_TrailerList_IgnoresNonChecksumNames()
+    {
+        var request = new S3Request(
+            "PUT",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>
+            {
+                ["x-amz-trailer"] = ["x-amz-meta-signature,x-amz-checksum-crc32"]
+            },
+            Stream.Null);
+
+        Action act = () => UploadChecksum.Create(request, Stream.Null);
+
+        act.Should().Throw<S3Exception>()
+            .Which.Error.Code.Should().Be(ErrorCode.InvalidRequest);
+    }
+
+    [TestMethod]
+    public void ConditionalHeaders_NonMatchingIfNoneMatch_ReturnsAfterPrecedenceEvaluation()
+    {
+        DateTime lastModified = DateTime.UtcNow.AddHours(-1);
+        var request = new S3Request(
+            "GET",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null)
+        {
+            IfNoneMatch = ["\"other-etag\""],
+            IfModifiedSince = DateTime.UtcNow.AddHours(1)
+        };
+
+        ConditionalHeaderEvaluator.EvaluateConditionalHeaders(
+            request,
+            "\"current-etag\"",
+            lastModified,
+            out bool notModified);
+
+        notModified.Should().BeFalse();
+    }
+
+    [TestMethod]
+    public void CopySourceConditionalHeaders_NonMatchingIfNoneMatch_ReturnsAfterPrecedenceEvaluation()
+    {
+        DateTime lastModified = DateTime.UtcNow.AddHours(-1);
+        var request = new S3Request(
+            "PUT",
+            "/bucket/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]>(),
+            Stream.Null)
+        {
+            CopySourceIfNoneMatch = ["\"other-etag\""],
+            CopySourceIfModifiedSince = DateTime.UtcNow.AddHours(1)
+        };
+
+        Action act = () => ConditionalHeaderEvaluator.EvaluateCopySourceConditionalHeaders(
+            request,
+            "\"current-etag\"",
+            lastModified);
+
+        act.Should().NotThrow();
+    }
+
+    [TestMethod]
     public void KeyEncodingService_CoversWireTransportCopyAndCanonicalEncoding()
     {
         var service = new KeyEncodingService();
@@ -585,6 +698,29 @@ public sealed class CoverageCompletionTests
         RequestTelemetry.StartCurrentStage("after").Should().BeNull();
         RequestTelemetry.StartCurrentCallback("after").Should().BeNull();
         RequestTelemetry.Current = null;
+    }
+
+    [TestMethod]
+    public void RequestTelemetry_MarkError_PreservesFirstStageAndHandlesEmptyValues()
+    {
+        var settings = new SharpS3Settings();
+        using var telemetry = new S3ServerTelemetry(settings.Telemetry, () => settings, () => true);
+        var request = new RequestTelemetry(telemetry, startActivity: false);
+
+        request.MarkError("first-error", "auth");
+        request.MarkError("replacement-error", "dispatch");
+        request.MarkError(null, null);
+        request.MarkError("", "");
+
+        typeof(RequestTelemetry).GetField("_ErrorType", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(request).Should().Be("replacement-error");
+        typeof(RequestTelemetry).GetField("_ErrorStage", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(request).Should().Be("auth");
+
+        var emptyStageRequest = new RequestTelemetry(telemetry, startActivity: false);
+        emptyStageRequest.MarkError(null, "");
+        typeof(RequestTelemetry).GetField("_ErrorStage", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(emptyStageRequest).Should().BeNull();
     }
 
     [TestMethod]

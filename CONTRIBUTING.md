@@ -22,10 +22,10 @@ cd SharpS3
 
 The solution is divided into the following projects:
 
-- **[`SharpS3`](SharpS3)**: The core Amazon S3 protocol library, containing client (`ISharpS3Client`) and server (`ISharpS3Server`) implementations, request dispatcher (`S3RequestDispatcher`), storage backends (`IS3StorageBackend`), models, and protocol serialization (targets `netstandard2.0` and `net10.0`).
-- **[`SharpS3.Generators`](SharpS3.Generators)**: Roslyn incremental source generators (`IIncrementalGenerator`) that produce compile-time XML serialization and deserialization routines, ensuring zero-reflection NativeAOT and trimming compatibility (targets `netstandard2.0`).
-- **[`SharpS3.Generators.Tests.Unit`](SharpS3.Generators.Tests.Unit)**: Unit tests for verifying source generator output and behavior.
-- **[`SharpS3.Tests.Unit`](SharpS3.Tests.Unit)** & **[`SharpS3.Tests.Integration`](SharpS3.Tests.Integration)**: Comprehensive test suites for protocol serialization, SigV4 authentication, storage backends, and end-to-end client/server workflows.
+- **[`SharpS3`](https://github.com/danielklecha/SharpS3/tree/main/SharpS3)**: The core Amazon S3 protocol library, containing client (`ISharpS3Client`) and server (`ISharpS3Server`) implementations, request dispatcher (`S3RequestDispatcher`), storage backends (`IS3StorageBackend`), models, and protocol serialization (targets `netstandard2.0` and `net10.0`).
+- **[`SharpS3.Generators`](https://github.com/danielklecha/SharpS3/tree/main/SharpS3.Generators)**: Roslyn incremental source generators (`IIncrementalGenerator`) that produce compile-time XML serialization and deserialization routines, ensuring zero-reflection NativeAOT and trimming compatibility (targets `netstandard2.0`).
+- **[`SharpS3.Generators.Tests.Unit`](https://github.com/danielklecha/SharpS3/tree/main/SharpS3.Generators.Tests.Unit)**: Unit tests for verifying source generator output and behavior.
+- **[`SharpS3.Tests.Unit`](https://github.com/danielklecha/SharpS3/tree/main/SharpS3.Tests.Unit)** & **[`SharpS3.Tests.Integration`](https://github.com/danielklecha/SharpS3/tree/main/SharpS3.Tests.Integration)**: Comprehensive test suites for protocol serialization, SigV4 authentication, storage backends, and end-to-end client/server workflows.
 
 ### Key Encoding Architecture (`SharpS3.Protocol`)
 
@@ -63,7 +63,7 @@ dotnet build --configuration Release
 If you are modifying or extending XML serialization or generator logic:
 
 - **Target Framework**: `SharpS3.Generators` targets `netstandard2.0` as required by the Roslyn compiler infrastructure.
-- **Testing Generators**: When changing generator logic, add or update tests in [`SharpS3.Generators.Tests.Unit`](SharpS3.Generators.Tests.Unit).
+- **Testing Generators**: When changing generator logic, add or update tests in [`SharpS3.Generators.Tests.Unit`](https://github.com/danielklecha/SharpS3/tree/main/SharpS3.Generators.Tests.Unit).
 - **IDE Caching**: Visual Studio and IDEs may cache generator outputs in background compiler processes. If generated code does not appear to reflect edits immediately, rebuild the solution or restart the IDE Roslyn language server.
 
 ### Running Tests

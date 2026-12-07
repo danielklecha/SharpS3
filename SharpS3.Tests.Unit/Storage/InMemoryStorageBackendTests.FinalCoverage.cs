@@ -16,6 +16,24 @@ using SharpS3.Storage.MemoryStorage;
 public partial class InMemoryStorageBackendTests
 {
     [TestMethod]
+    public async Task InMemoryBackend_ConfigurationAndInternalStoresReflectCurrentState()
+    {
+        var backend = new InMemoryStorageBackend();
+        await backend.CreateBucketService!.CreateBucketAsync("internal-stores", null);
+        var upload = await backend.CreateMultipartUploadService!.CreateMultipartUploadAsync("internal-stores", "key");
+
+        backend.ValidatePartETags.Should().BeTrue();
+        backend.MaxObjectSize.Should().BeNull();
+        backend.Buckets.Should().ContainKey("internal-stores");
+        backend.Uploads.Should().ContainKey(upload.UploadId);
+
+        backend.ValidatePartETags = false;
+        backend.MaxObjectSize = 42;
+        backend.ValidatePartETags.Should().BeFalse();
+        backend.MaxObjectSize.Should().Be(42);
+    }
+
+    [TestMethod]
     public async Task VersionedDelete_HidesCurrentObjectAndSuspensionPreservesHistory()
     {
         const string bucket = "version-suspension";

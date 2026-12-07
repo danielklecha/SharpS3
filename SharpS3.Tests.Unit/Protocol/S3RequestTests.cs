@@ -579,6 +579,78 @@ public class S3RequestTests
         settings.GetMatchingBaseDomain("mybucket.attacker.com").Should().BeNull();
     }
 
+    [TestMethod]
+    public void AuthorizationAndCopySource_ParseAlternativeShapes()
+    {
+        Action malformedCredential = () => CreateRequest(
+            "PUT",
+            "/bucket/key",
+            headers: new Dictionary<string, string[]>
+            {
+                ["authorization"] = ["AWS4-HMAC-SHA256 Credential=one/two"]
+            });
+        malformedCredential.Should().Throw<S3Exception>();
+
+        var copy = CreateRequest(
+            "PUT",
+            "/bucket/key",
+            headers: new Dictionary<string, string[]>
+            {
+                ["x-amz-copy-source"] = ["source-key"]
+            });
+        copy.CopySourceBucket.Should().Be("source-key");
+        copy.CopySourceKey.Should().BeNull();
+
+        var copiedVersion = CreateRequest(
+            "PUT",
+            "/bucket/key",
+            headers: new Dictionary<string, string[]>
+            {
+                ["x-amz-copy-source"] = ["source/key?versionId=v1"]
+            });
+        copiedVersion.CopySourceBucket.Should().Be("source");
+        copiedVersion.CopySourceKey.Should().Be("key");
+        copiedVersion.CopySourceVersionId.Should().Be("v1");
+
+        var validAuth = CreateRequest(
+            "PUT",
+            "/bucket/key",
+            headers: new Dictionary<string, string[]>
+            {
+                ["authorization"] =
+                    ["AWS4-HMAC-SHA256 Credential=AKIA123/20261119/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abc123"]
+            });
+        validAuth.SignatureVersion.Should().Be(S3SignatureVersion.Version4);
+        validAuth.AccessKey.Should().Be("AKIA123");
+        validAuth.CredentialScopeDate.Should().Be("20261119");
+        validAuth.Region.Should().Be("us-east-1");
+        validAuth.CredentialScopeService.Should().Be("s3");
+        validAuth.CredentialScopeTerminator.Should().Be("aws4_request");
+        validAuth.SignedHeaders.Should().Contain("host");
+        validAuth.Signature.Should().Be("abc123");
+
+        var virtualSettings = new SharpS3Settings { BaseDomains = ["example.com"] };
+        var virtualHosted = new S3Request(
+            "GET",
+            "/key",
+            new Dictionary<string, string>(),
+            new Dictionary<string, string[]> { ["host"] = ["bucket.example.com"] },
+            Stream.Null,
+            virtualSettings);
+        virtualHosted.RequestStyle.Should().Be(S3RequestStyle.VirtualHostedStyle);
+        virtualHosted.Bucket.Should().Be("bucket");
+        virtualHosted.Key.Should().Be("key");
+
+        Action aws2Action = () => CreateRequest(
+            "PUT",
+            "/bucket/key",
+            headers: new Dictionary<string, string[]>
+            {
+                ["authorization"] = ["AWS key:signature"]
+            });
+        aws2Action.Should().Throw<S3Exception>();
+    }
+
     #endregion
 
 }

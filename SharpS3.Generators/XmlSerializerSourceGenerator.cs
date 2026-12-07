@@ -36,6 +36,26 @@ public class XmlSerializerSourceGenerator : IIncrementalGenerator
 
     internal static void Execute(Compilation compilation, ImmutableArray<INamedTypeSymbol> types, SourceProductionContext context)
     {
+        var (modelsToGenerate, enumsToGenerate) = CollectModelsAndEnums(compilation, types);
+
+        GenerateHelpers(context);
+
+        // Generate Enum Helpers
+        GenerateEnumParsers(context, enumsToGenerate);
+
+        // Generate Model Serializers
+        GenerateModelSerializers(context, modelsToGenerate, compilation);
+    }
+
+    /// <summary>
+    /// Discovers the model classes and enums for which serializers should be generated.
+    /// Extracted into its own method so it can be invoked directly in tests without a
+    /// <see cref="SourceProductionContext" /> instance (which is sealed).
+    /// </summary>
+    internal static (HashSet<INamedTypeSymbol> Models, HashSet<INamedTypeSymbol> Enums) CollectModelsAndEnums(
+        Compilation compilation,
+        ImmutableArray<INamedTypeSymbol> types)
+    {
         var xmlRootAttrSymbol = compilation.GetTypeByMetadataName("System.Xml.Serialization.XmlRootAttribute");
         var xmlElementAttrSymbol = compilation.GetTypeByMetadataName("System.Xml.Serialization.XmlElementAttribute");
         var xmlEnumAttrSymbol = compilation.GetTypeByMetadataName("System.Xml.Serialization.XmlEnumAttribute");
@@ -70,7 +90,6 @@ public class XmlSerializerSourceGenerator : IIncrementalGenerator
             }
         }
 
-        // Also discover any referenced model types (e.g. child classes, XmlInclude)
         var queue = new Queue<INamedTypeSymbol>(modelsToGenerate);
         while (queue.Count > 0)
         {
@@ -131,14 +150,7 @@ public class XmlSerializerSourceGenerator : IIncrementalGenerator
             }
         }
 
-        // Generate Helpers
-        GenerateHelpers(context);
-
-        // Generate Enum Helpers
-        GenerateEnumParsers(context, enumsToGenerate);
-
-        // Generate Model Serializers
-        GenerateModelSerializers(context, modelsToGenerate, compilation);
+        return (modelsToGenerate, enumsToGenerate);
     }
 
     internal static bool HasAttribute(INamedTypeSymbol type, INamedTypeSymbol? attrSymbol)

@@ -35,7 +35,7 @@ internal sealed class ObjectLockOperations : IS3ObjectLockBackend, IS3ObjectLock
         lock (_Context._BucketLifecycleLock)
         {
             _Context.GetBucket(bucket);
-            var meta = _Context._BucketMeta.GetOrAdd(bucket, _ => new StoredBucketMeta());
+            var meta = _Context.GetBucketMeta(bucket);
             lock (meta.SyncRoot)
             {
                 meta.ObjectLock = snapshot;

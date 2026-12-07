@@ -755,8 +755,7 @@ public class S3Request : IS3Request
                 if (slash < 0)
                 {
                     Bucket = pathWithoutLeading.TrimEnd('/');
-                    if (!string.IsNullOrEmpty(Bucket))
-                        BucketNameValidator.Validate(Bucket);
+                    BucketNameValidator.Validate(Bucket!);
                     Key = null;
                 }
                 else

@@ -17,6 +17,17 @@ using SharpS3.Storage.MemoryStorage;
 public class CallbackStorageBackendTests
 {
     [TestMethod]
+    public void Capabilities_ReturnsConfiguredValue()
+    {
+        var backend = new CallbackStorageBackend
+        {
+            Capabilities = S3StorageCapabilities.Versioning
+        };
+
+        backend.Capabilities.Should().Be(S3StorageCapabilities.Versioning);
+    }
+
+    [TestMethod]
     public async Task CapturedServices_UseSharedCallbackStateWithoutUsingTheBackendAsAService()
     {
         var backend = new CallbackStorageBackend

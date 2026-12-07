@@ -62,12 +62,9 @@ public static class ConditionalHeaderEvaluator
                 }
                 throw new S3Exception(new Error(ErrorCode.PreconditionFailed, "At least one of the pre-conditions you specified did not hold."));
             }
-            // Per RFC 9110 §13.1.3: if If-None-Match is present, If-Modified-Since must be ignored.
-            return;
         }
-
         // 4. If-Modified-Since (evaluated only if If-None-Match is absent, per RFC 9110 §13.1.3)
-        if (req.IfModifiedSince.HasValue && (req.HttpMethod == "GET" || req.HttpMethod == "HEAD"))
+        else if (req.IfModifiedSince.HasValue && (req.HttpMethod == "GET" || req.HttpMethod == "HEAD"))
         {
             long lastModSec = new DateTimeOffset(utcLastMod).ToUnixTimeSeconds();
             long modSec = new DateTimeOffset(req.IfModifiedSince.Value).ToUnixTimeSeconds();
@@ -114,12 +111,9 @@ public static class ConditionalHeaderEvaluator
         {
             bool match = req.CopySourceIfNoneMatch.Any(t => t == "*" || ConstantTimeHelper.FixedTimeEqualsString(t.Trim('"'), cleanEtag));
             if (match) throw new S3Exception(new Error(ErrorCode.PreconditionFailed));
-            // Skip if-modified-since when if-none-match is present
-            return;
         }
-
         // 4. x-amz-copy-source-if-modified-since (only if If-None-Match is absent)
-        if (req.CopySourceIfModifiedSince.HasValue)
+        else if (req.CopySourceIfModifiedSince.HasValue)
         {
             long lastModSec = new DateTimeOffset(utcLastMod).ToUnixTimeSeconds();
             long modSec = new DateTimeOffset(req.CopySourceIfModifiedSince.Value).ToUnixTimeSeconds();

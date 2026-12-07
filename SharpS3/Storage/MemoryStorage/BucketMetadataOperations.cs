@@ -46,7 +46,7 @@ internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvi
     public Task SetBucketAclAsync(string bucket, AccessControlPolicy acl, CancellationToken cancellationToken = default)
     {
         _Context.GetBucket(bucket);
-        var meta = _Context._BucketMeta.GetOrAdd(bucket, _ => new StoredBucketMeta());
+        var meta = _Context.GetBucketMeta(bucket);
         lock (meta.SyncRoot)
         {
             meta.Acl = S3MetadataHelper.CopyAcl(acl);
@@ -87,7 +87,7 @@ internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvi
     public Task SetBucketTagsAsync(string bucket, Tagging tags, CancellationToken cancellationToken = default)
     {
         _Context.GetBucket(bucket);
-        var meta = _Context._BucketMeta.GetOrAdd(bucket, _ => new StoredBucketMeta());
+        var meta = _Context.GetBucketMeta(bucket);
         lock (meta.SyncRoot)
         {
             meta.Tags = S3MetadataHelper.CopyTags(tags);
@@ -130,7 +130,7 @@ internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvi
         lock (_Context._BucketLifecycleLock)
         {
             _Context.GetBucket(bucket);
-            var meta = _Context._BucketMeta.GetOrAdd(bucket, _ => new StoredBucketMeta());
+            var meta = _Context.GetBucketMeta(bucket);
             lock (meta.SyncRoot)
             {
                 if (meta.ObjectLock != null && configuration.Status != VersioningStatusEnum.Enabled)
@@ -162,7 +162,7 @@ internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvi
     public Task SetBucketWebsiteAsync(string bucket, WebsiteConfiguration configuration, CancellationToken cancellationToken = default)
     {
         _Context.GetBucket(bucket);
-        var meta = _Context._BucketMeta.GetOrAdd(bucket, _ => new StoredBucketMeta());
+        var meta = _Context.GetBucketMeta(bucket);
         lock (meta.SyncRoot)
         {
             meta.Website = configuration;
@@ -203,7 +203,7 @@ internal sealed class BucketMetadataOperations : IS3BucketMetadataOperationProvi
     public Task SetBucketLoggingAsync(string bucket, BucketLoggingStatus logging, CancellationToken cancellationToken = default)
     {
         _Context.GetBucket(bucket);
-        var meta = _Context._BucketMeta.GetOrAdd(bucket, _ => new StoredBucketMeta());
+        var meta = _Context.GetBucketMeta(bucket);
         lock (meta.SyncRoot)
         {
             meta.Logging = logging;

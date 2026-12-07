@@ -12,16 +12,22 @@ public class OperationLimitsSettingsTests
     {
         var settings = new OperationLimitsSettings();
         Action act = () => settings.MaxFailedAuthenticationsPerMinute = 0;
-        act.Should().Throw<ArgumentOutOfRangeException>();
+        act.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxFailedAuthenticationsPerMinute");
 
         Action actNegative = () => settings.MaxFailedAuthenticationsPerMinute = -5;
-        actNegative.Should().Throw<ArgumentOutOfRangeException>();
+        actNegative.Should().Throw<ArgumentOutOfRangeException>()
+            .WithParameterName("MaxFailedAuthenticationsPerMinute");
     }
 
     [TestMethod]
     public void MaxFailedAuthenticationsPerMinute_ValidValue_Accepted()
     {
         var settings = new OperationLimitsSettings();
+        settings.MaxFailedAuthenticationsPerMinute = null;
+        settings.MaxFailedAuthenticationsPerMinute.Should().BeNull();
+        settings.MaxFailedAuthenticationsPerMinute = 1;
+        settings.MaxFailedAuthenticationsPerMinute.Should().Be(1);
         settings.MaxFailedAuthenticationsPerMinute = 10;
         settings.MaxFailedAuthenticationsPerMinute.Should().Be(10);
     }
