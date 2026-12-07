@@ -23,18 +23,19 @@ public sealed class StorageRemainingGapsFileIteration3Tests
     [TestMethod]
     public void AtomicReplacementProbe_RetriesTransientIoFailures()
     {
-        usingScope(out _, out string storage, out string uploads);
-        string source = Path.Combine(uploads, "locked-source");
-        string destination = Path.Combine(storage, "locked-destination");
-        File.WriteAllText(source, "source");
-        using var destinationLock = new FileStream(
-            destination,
-            FileMode.CreateNew,
-            FileAccess.ReadWrite,
-            FileShare.None);
+        int attempts = 0;
+        Action replace = () =>
+        {
+            attempts++;
+            if (attempts < 3)
+                throw new IOException("transient");
+        };
 
-        Action replace = () => FileSystemProviderContext.VerifyAtomicReplacement(source, destination);
-        replace.Should().Throw<IOException>();
+        Action verify = () =>
+            FileSystemProviderContext.VerifyAtomicReplacement("source", "destination", replace);
+
+        verify.Should().NotThrow();
+        attempts.Should().Be(3);
     }
 
     private string _testDirectory = null!;

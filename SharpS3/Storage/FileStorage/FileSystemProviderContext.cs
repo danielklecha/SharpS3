@@ -290,12 +290,17 @@ internal sealed class FileSystemProviderContext
 
     internal static void VerifyAtomicReplacement(string source, string destination)
     {
+        VerifyAtomicReplacement(source, destination, () => File.Replace(source, destination, null));
+    }
+
+    internal static void VerifyAtomicReplacement(string source, string destination, Action replace)
+    {
         Exception? lastFailure = null;
         for (int attempt = 0; attempt < 4; attempt++)
         {
             try
             {
-                File.Replace(source, destination, null);
+                replace();
                 return;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
