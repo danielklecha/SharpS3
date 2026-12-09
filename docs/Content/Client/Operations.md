@@ -29,6 +29,7 @@ The `ISharpS3Client` interface exposes the following strongly-typed S3 operation
 | Delete-Bucket-Website | `DeleteBucketWebsiteAsync` | [DeleteBucketWebsite.md](DeleteBucketWebsite.md) |
 | Get-Bucket-Logging | `GetBucketLoggingAsync` | [GetBucketLogging.md](GetBucketLogging.md) |
 | Set-Bucket-Logging | `SetBucketLoggingAsync` | [SetBucketLogging.md](SetBucketLogging.md) |
+| Get/Put/Delete-Bucket-Policy | `GetBucketPolicyAsync`, `PutBucketPolicyAsync`, `DeleteBucketPolicyAsync` | [BucketPolicy.md](BucketPolicy.md) |
 
 ## Object Operations
 

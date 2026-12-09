@@ -44,6 +44,8 @@
       href: GetBucketLogging.md
     - name: Set-Bucket-Logging
       href: SetBucketLogging.md
+    - name: Bucket-Policy
+      href: BucketPolicy.md
     - name: Get-Object
       href: GetObject.md
     - name: Object-Versions

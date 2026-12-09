@@ -68,6 +68,7 @@ service properties.
 * `GetBucketAclAsync`, `SetBucketAclAsync`, `DeleteBucketAclAsync`: Manages bucket access control policies.
 * `GetBucketTagsAsync`, `SetBucketTagsAsync`, `DeleteBucketTagsAsync`: Manages bucket key-value tags.
 * `GetBucketVersioningAsync`, `SetBucketVersioningAsync`: Configures bucket versioning status.
+* `GetBucketPolicyAsync`, `PutBucketPolicyAsync`, `DeleteBucketPolicyAsync`: Stores and retrieves bucket policy text. The built-in backends do not evaluate policy documents for authorization.
 * `GetBucketWebsiteAsync`, `SetBucketWebsiteAsync`, `DeleteBucketWebsiteAsync`: Manages static website hosting configuration.
 * `GetBucketLoggingAsync`, `SetBucketLoggingAsync`: Manages server access logging status.
 
@@ -106,7 +107,7 @@ backends must enforce Object Lock protections themselves.
 |---|---|---|
 | **File System** | `FileSystemStorageBackend` | Production standalone servers, edge appliances, NAS/SAN storage, on-prem S3 storage. |
 | **In-Memory** | `InMemoryStorageBackend` | Unit tests, integration tests, CI pipelines, local development, ephemeral mock servers. |
-| **Callback** | `CallbackStorageBackend` | Mocking specific backend behaviors or intercepting calls in tests. |
+| **Callback** | `CallbackStorageBackend` | Callback-based integrations, migration adapters, testing and mocking. |
 | **Custom** | Custom implementation | Azure Blob Storage, Google Cloud Storage, PostgreSQL/SQLite large object stores. |
 
 ### Capabilities and callback defaults

@@ -4,7 +4,7 @@
 [![NuGet downloads](https://img.shields.io/nuget/dt/SharpS3.svg)](https://www.nuget.org/packages/SharpS3)
 [![Docs](https://img.shields.io/badge/project-docs-blue)](https://danielklecha.github.io/SharpS3/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/danielklecha/SharpS3/blob/master/LICENSE)
-[![Coverage Status](https://coveralls.io/repos/github/danielklecha/SharpS3/badge.svg?branch=master)](https://coveralls.io/github/danielklecha/SharpS3?branch=master)
+[![Coverage Status](https://coveralls.io/repos/github/danielklecha/SharpS3/badge.svg?branch=main)](https://coveralls.io/github/danielklecha/SharpS3?branch=main)
 
 A transport-agnostic .NET library for building Amazon S3 compatible clients, servers, and storage backends.
 
@@ -29,6 +29,7 @@ A transport-agnostic .NET library for building Amazon S3 compatible clients, ser
 - **Pluggable Storage Backends (`IS3StorageBackend`)**:
   - `InMemoryStorageBackend`: Fast, thread-safe in-memory backend for unit tests and local development.
   - `FileSystemStorageBackend`: Production-grade disk storage with directory-based buckets, file-based objects, atomic streaming writes, XML sidecar metadata (`.s3meta.xml`), path-traversal protection, and directory pruning.
+  - `CallbackStorageBackend`: Delegate-driven backend for callback-based integrations, migration adapters, and test/mocking scenarios.
 - **Verb-Specific & Catch-All Routing**: Clean `ReceiveGetRequestAsync`, `ReceiveHeadRequestAsync`, `ReceivePutRequestAsync`, `ReceivePostRequestAsync`, and `ReceiveDeleteRequestAsync` methods alongside catch-all `ReceiveRequestAsync`.
 - **Built-in Observability & OpenTelemetry**: Instruments metric counters, histograms, and distributed tracing spans via `System.Diagnostics.Metrics` and `System.Diagnostics.ActivitySource`.
 - **Target Frameworks**: Targets **`.NET Standard 2.0`** and **`.NET 10.0`** for broad cross-platform and runtime support.
@@ -46,7 +47,8 @@ matrix describes built-in backend support:
 | Bucket/object versioning and version listing | Supported | Not implemented | The filesystem backend rejects enabling versioning and using non-null version IDs; version listings contain only unversioned objects with the `null` version ID. |
 | SSE-S3, SSE-KMS and SSE-C | Not implemented | Not implemented | SSE headers return `NotImplemented`; non-default `SharpS3Settings.Sse` options fail fast. |
 | Object restore and `SelectObjectContent` | Not implemented | Not implemented | |
-| Bucket policies, lifecycle, bucket-level CORS configuration, replication and event notifications | Not implemented | Not implemented | Requests for these sub-resources return `NotImplemented` (or reach `DefaultRequestHandler`). Global CORS response headers are available, but are not bucket CORS configuration. |
+| Bucket policy document operations (get, put, delete) | Supported | Supported | Policy text is stored and returned, but is not evaluated for authorization; ACLs govern access. |
+| Bucket policy evaluation, lifecycle, bucket-level CORS configuration, replication and event notifications | Not implemented | Not implemented | Unsupported sub-resources return `NotImplemented` (or reach `DefaultRequestHandler`). Global CORS response headers are available, but are not bucket CORS configuration. |
 
 Object Lock in the in-memory backend is **not durable or a compliance-grade WORM store**: all objects and protections
 are lost when the process exits. SharpS3 uses its existing ACL permissions, not separate AWS IAM Object Lock
@@ -172,6 +174,7 @@ SharpS3 separates the S3 wire protocol from persistence through the `IS3StorageB
 |---|---|---|
 | **In-Memory** | `InMemoryStorageBackend` | Unit testing, integration tests, mock services, ephemeral cache |
 | **File System** | `FileSystemStorageBackend` | Local S3 storage, edge appliances, NAS/SAN storage, on-prem S3 |
+| **Callback** | `CallbackStorageBackend` | Callback-based integrations, migration adapters, testing and mocking |
 | **Custom** | `IS3StorageBackend` | Azure Blob, Google Cloud Storage, SQLite, or database backends |
 
 ### Custom Storage Backend Example

@@ -41,6 +41,9 @@ The expiration must not exceed seven days, the credential scope date/region/serv
 `host` must be signed. Dates beyond `MaxClockSkew` in the future are rejected, so a far-future timestamp cannot be
 used to create an effectively long-lived URL.
 
+Bucket policy documents can be stored and retrieved through the bucket-policy operations, but SharpS3 does not
+evaluate them when authorizing requests. The built-in ACL authorizer uses bucket and object ACLs instead.
+
 ---
 
 ## 3. Streaming AWS-Chunked SigV4 Payloads
